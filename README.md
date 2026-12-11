@@ -136,3 +136,5 @@ streaming sans charger le fichier en mémoire.
 ## Licence
 
 [MIT](LICENSE). Fourni sans aucune garantie : voir l'avertissement en tête de ce fichier.
+
+Contributions : voir [CONTRIBUTING.md](CONTRIBUTING.md).
