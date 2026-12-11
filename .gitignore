@@ -6,3 +6,5 @@ data/*.afkm
 .coverage
 .mypy_cache/
 .ruff_cache/
+keys/
+*.dec

@@ -13,7 +13,8 @@ Prototype expérimental de chiffrement par segments en Python.
 | HKDF-SHA256 | Dérive une clé distincte par segment depuis la clé racine | `afkm/crypto.py` |
 | AAD (index + nombre de segments) | Lie chaque segment à sa position : réordonner ou tronquer fait échouer l'authentification | `afkm/crypto.py` |
 | Arbre de Merkle (SHA-256) | Engagement d'intégrité sur `nonce‖ciphertext` de tous les segments, vérifiable sans clé | `afkm/merkle.py` |
-| Ratchet | Dérivation à sens unique `root → root'` (HKDF) | `afkm/ratchet.py` |
+| Ratchet | Chaque fichier est chiffré à une *époque* n ; la clé d'époque avance à sens unique (HKDF) après chaque chiffrement | `afkm/ratchet.py` |
+| Conteneur `.afkm` | En-tête (magic, époque, nb de segments, racine Merkle) + segments ; la racine est vérifiée avant tout déchiffrement | `afkm/container.py` |
 
 Les fichiers sont découpés en segments de 1 Mo.
 
@@ -31,25 +32,32 @@ pip install -r requirements.txt
 ## Utilisation
 
 ```powershell
-python afkm\main.py                     # chiffre data\sample.txt
-python afkm\main.py data\bigfile.bin    # chiffre un fichier au choix
+python afkm\main.py                          # démo en mémoire (2 fichiers, 2 époques)
+python afkm\main.py data\bigfile.bin         # démo sur un fichier au choix
+python afkm\main.py encrypt data\sample.txt  # écrit data\sample.txt.afkm
+python afkm\main.py decrypt data\sample.txt.afkm   # écrit data\sample.dec
 ```
 
-Sortie attendue :
+Un dossier de clés optionnel peut être donné en dernier argument
+(défaut : `keys\`, ignoré par git).
+
+**Fonctionnement du ratchet** : `keys\root.key` contient `root0`
+(côté destinataire) et `keys\state.json` la clé de l'époque courante
+(côté émetteur). Chaque `encrypt` chiffre sous la clé de l'époque n, écrit
+n dans le conteneur, puis avance l'état à n+1 et écrase l'ancienne clé.
+`decrypt` relit n et dérive la clé par `key_at(root0, n)`. Un fichier
+chiffré à l'époque n ne s'ouvre donc pas avec la clé d'une autre époque.
+
+Sortie de la démo :
 
 ```text
 Generating root key...
 Encrypting segments...
 Building Merkle tree...
-Merkle root: <hex>
-Ratchet: root0 != root1 != root2 -> True
-Ratcheted key rejected (InvalidTag).
+Epochs: 0 -> 1 (sender now at 2)
+Wrong-epoch key rejected (InvalidTag).
 Encryption completed.
 ```
-
-`main.py` chiffre le fichier, calcule la racine Merkle, avance le ratchet,
-vérifie l'intégrité puis le déchiffrement, et contrôle que la clé après
-ratchet ne peut pas ouvrir les données de l'époque 0.
 
 Dans VS Code, `F5` lance la configuration « AFKM » (`.vscode\launch.json`).
 
@@ -62,7 +70,7 @@ pytest -k fuzz -v        # 10 000 messages aléatoires
 
 Les tests couvrent : aller-retour, ciphertext modifié, mauvaise clé,
 mauvais nonce, ordre des segments, troncature, ratchet, Merkle, fuzzing
-et exécution de bout en bout de `main.py`.
+conteneur (altérations, troncature), époques successives via la CLI et démo de bout en bout.
 
 ## Qualité
 
@@ -75,8 +83,7 @@ mypy afkm --strict
 ```
 
 État actuel : ruff 0 erreur, bandit 0 issue, mypy strict propre,
-couverture 97 % (les lignes non couvertes sont les branches d'erreur
-de `main.py`).
+couverture 99 %.
 
 ## Benchmark
 
@@ -90,12 +97,16 @@ Measure-Command { python afkm\main.py data\bigfile.bin }
 
 ## Limites connues
 
-- Pas de format de conteneur : nonces et ciphertexts restent en mémoire,
-  rien n'est écrit sur disque.
-- Le ratchet n'est pas encore relié au chiffrement des fichiers : il est
-  démontré en parallèle mais ne fait pas tourner la clé d'un fichier à l'autre.
-- La racine Merkle n'est ni signée ni stockée ; elle n'a de valeur que
-  transmise par un canal de confiance.
+- `root.key` et `state.json` sont stockés en clair dans le même dossier :
+  c'est une commodité de prototype. En pratique, l'émetteur ne doit garder
+  que l'état courant et le destinataire que `root0`, séparément.
+- L'écrasement de l'ancienne clé est un simple réécriture de fichier, sans
+  effacement sécurisé du support.
+- Le décalage d'époque suppose que les deux côtés restent synchronisés ;
+  retrouver l'époque n coûte n dérivations HKDF.
+- La racine Merkle de l'en-tête détecte la corruption mais n'est pas signée :
+  un attaquant pouvant réécrire tout le fichier peut en produire une valide
+  (l'authentification GCM par segment l'empêche toutefois de forger du contenu).
 - La sécurité réelle repose sur AES-256-GCM, HKDF-SHA256 et le générateur
   aléatoire du système. L'architecture de dérivation et de ratchet relève
   de la recherche, pas d'une preuve de sécurité.
@@ -103,4 +114,4 @@ Measure-Command { python afkm\main.py data\bigfile.bin }
 ## Pistes pour la v2
 
 ML-KEM-1024, BLAKE3, signatures Ed25519, compression, multi-threading,
-conteneur binaire AFKM, ratchet intégré au flux de chiffrement.
+streaming sans charger le fichier en mémoire.
