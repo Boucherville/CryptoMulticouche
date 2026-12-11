@@ -138,3 +138,4 @@ streaming sans charger le fichier en mémoire.
 [MIT](LICENSE). Fourni sans aucune garantie : voir l'avertissement en tête de ce fichier.
 
 Contributions : voir [CONTRIBUTING.md](CONTRIBUTING.md).
+Sécurité : voir [SECURITY.md](SECURITY.md).
