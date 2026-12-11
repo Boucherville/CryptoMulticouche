@@ -130,3 +130,7 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
 
 ML-KEM-1024, BLAKE3, signatures Ed25519, compression, multi-threading,
 streaming sans charger le fichier en mémoire.
+
+## Licence
+
+[MIT](LICENSE). Fourni sans aucune garantie : voir l'avertissement en tête de ce fichier.
