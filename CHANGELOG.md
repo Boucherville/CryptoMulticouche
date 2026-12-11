@@ -1,0 +1,25 @@
+# Changelog
+
+Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
+Le projet n'a pas encore de version publiée ; tout est regroupé sous « Non publié ».
+
+## [Non publié]
+
+### Ajouté
+- Chiffrement par segments de 1 Mo en AES-256-GCM, avec une clé par segment
+  dérivée par HKDF-SHA256 et une AAD liant l'index et le nombre de segments
+  (réordonnancement et troncature détectés).
+- Arbre de Merkle SHA-256 avec séparation de domaine feuilles/nœuds.
+- Ratchet à sens unique : un fichier est chiffré à l'époque n, puis l'état
+  avance à n+1 et l'ancienne clé est écrasée.
+- Conteneur binaire `.afkm` (marqueur, époque, nombre de segments, racine
+  Merkle, segments), vérifié avant tout déchiffrement.
+- CLI : `init`, `encrypt`, `decrypt` et démo en mémoire. La clé racine
+  (`keys\recipient`) et l'état du ratchet (`keys\sender`) sont dans deux
+  dossiers distincts.
+- Tests (aller-retour, altérations, mauvaise clé/nonce, ordre, troncature,
+  fuzzing de 10 000 messages, CLI), couverture à 99 %.
+- Intégration continue GitHub Actions (ruff, mypy strict, bandit, pytest)
+  sur Ubuntu et Windows, Python 3.11 et 3.12.
+- Documentation : README avec benchmark (100 Mo : ~0,65 s pour `encrypt`,
+  ~0,59 s pour `decrypt`), LICENSE (MIT), CONTRIBUTING, SECURITY, CODEOWNERS.

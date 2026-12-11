@@ -139,3 +139,4 @@ streaming sans charger le fichier en mémoire.
 
 Contributions : voir [CONTRIBUTING.md](CONTRIBUTING.md).
 Sécurité : voir [SECURITY.md](SECURITY.md).
+Historique : voir [CHANGELOG.md](CHANGELOG.md).
