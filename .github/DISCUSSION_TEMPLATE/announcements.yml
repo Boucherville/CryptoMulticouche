@@ -1,0 +1,31 @@
+title: "[Annonce] "
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version ou sujet
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Résumé
+      description: L'essentiel en quelques lignes.
+    validations:
+      required: true
+  - type: textarea
+    id: changes
+    attributes:
+      label: Changements notables
+      description: Nouveautés, corrections, et surtout toute modification du format `.afkm` ou rupture de compatibilité.
+  - type: textarea
+    id: links
+    attributes:
+      label: Liens
+      description: Release, CHANGELOG, issues ou pull requests concernées.
+  - type: textarea
+    id: notice
+    attributes:
+      label: Avertissements
+      description: Limites connues, migration nécessaire, ou rappel que le projet reste un prototype non audité.
