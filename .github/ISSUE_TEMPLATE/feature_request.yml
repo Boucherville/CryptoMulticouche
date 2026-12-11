@@ -1,0 +1,35 @@
+name: Demande de fonctionnalité
+description: Proposer une amélioration ou une nouvelle fonctionnalité
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problème ou besoin
+      description: Quel problème cette fonctionnalité résout-elle ?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposition
+      description: Comportement souhaité, par exemple une commande de la CLI ou un changement de format.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives envisagées
+  - type: dropdown
+    id: crypto
+    attributes:
+      label: Impact cryptographique
+      description: Touche-t-elle aux primitives, aux clés, au ratchet ou au format `.afkm` ?
+      options: [Non, Oui, Je ne sais pas]
+    validations:
+      required: true
+  - type: textarea
+    id: crypto-details
+    attributes:
+      label: Détails cryptographiques
+      description: Si oui, décrivez le modèle de menace visé et la primitive ou la bibliothèque envisagée.
