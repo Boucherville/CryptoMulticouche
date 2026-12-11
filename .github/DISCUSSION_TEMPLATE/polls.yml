@@ -1,0 +1,19 @@
+title: "[Sondage] "
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question du sondage
+      description: Une question précise, dont les réponses sont comparables.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Contexte
+      description: Pourquoi cette question, et quelle décision en dépend (format `.afkm`, CLI, priorités de la v2...).
+  - type: input
+    id: deadline
+    attributes:
+      label: Date de clôture
+      placeholder: AAAA-MM-JJ
