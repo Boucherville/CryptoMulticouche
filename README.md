@@ -91,12 +91,23 @@ couverture 99 %.
 
 ## Benchmark
 
-Sur un fichier de 100 Mo (`fsutil file createnew data\bigfile.bin 104857600`),
-`main.py` met environ 0,5 s, chiffrement **et** déchiffrement de vérification
-inclus, soit ~400 Mo/s.
+Fichier de 100 Mo (`fsutil file createnew data\bigfile.bin 104857600`),
+3 exécutions de la CLI (Python 3.12, Windows 11) :
+
+| Commande | Durée | Débit |
+|---|---|---|
+| `encrypt` | 0,63 – 0,70 s | ~150 Mo/s |
+| `decrypt` | 0,58 – 0,60 s | ~170 Mo/s |
+
+Chaque durée inclut le démarrage de Python (~0,1 s), la lecture du fichier
+et l'écriture de la sortie. Le conteneur `.afkm` pèse 3 438 octets de plus
+que l'original (46 octets d'en-tête + 32 octets par segment de 1 Mo).
+Le fichier déchiffré est identique à l'original (même hash SHA-256).
 
 ```powershell
-Measure-Command { python afkm\main.py data\bigfile.bin }
+python afkm\main.py init keys\s keys\r
+Measure-Command { python afkm\main.py encrypt data\bigfile.bin keys\s }
+Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
 ```
 
 ## Limites connues
