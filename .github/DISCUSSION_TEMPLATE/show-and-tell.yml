@@ -1,0 +1,35 @@
+title: "[Réalisation] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Montrez ce que vous avez construit ou expérimenté avec AFKM-256.
+        Rappel : le projet est un prototype non audité, à ne pas présenter
+        comme une protection de données critiques.
+        Une **faille de sécurité** ne doit jamais être publiée ici : utilisez le
+        [signalement privé](https://github.com/Boucherville/CryptoMulticouche/security/advisories/new).
+  - type: textarea
+    id: what
+    attributes:
+      label: Ce que vous avez fait
+      description: Un fork, une expérience, un benchmark, un portage, une intégration...
+    validations:
+      required: true
+  - type: input
+    id: link
+    attributes:
+      label: Lien
+      description: Dépôt, article ou démonstration, s'il existe.
+      placeholder: https://
+  - type: textarea
+    id: learned
+    attributes:
+      label: Résultats et enseignements
+      description: Chiffres, difficultés rencontrées, retours sur la conception.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Avant de poster
+      options:
+        - label: Je n'ai collé aucune clé ni donnée sensible
+          required: true
