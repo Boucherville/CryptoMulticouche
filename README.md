@@ -35,7 +35,7 @@ pip install -r requirements.txt
 python afkm\main.py                          # démo en mémoire (2 fichiers, 2 époques)
 python afkm\main.py data\bigfile.bin         # démo sur un fichier au choix
 python afkm\main.py encrypt data\sample.txt  # écrit data\sample.txt.afkm
-python afkm\main.py decrypt data\sample.txt.afkm   # écrit data\sample.dec
+python afkm\main.py decrypt data\sample.txt.afkm   # écrit data\sample.txt.dec
 ```
 
 Un dossier de clés optionnel peut être donné en dernier argument
@@ -69,7 +69,7 @@ pytest -k fuzz -v        # 10 000 messages aléatoires
 ```
 
 Les tests couvrent : aller-retour, ciphertext modifié, mauvaise clé,
-mauvais nonce, ordre des segments, troncature, ratchet, Merkle, fuzzing
+mauvais nonce, ordre des segments, troncature, ratchet, Merkle, fuzzing,
 conteneur (altérations, troncature), époques successives via la CLI et démo de bout en bout.
 
 ## Qualité
