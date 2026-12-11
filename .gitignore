@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+.pytest_cache/
+data/bigfile.bin
+data/*.afkm
+.coverage
+.mypy_cache/
+.ruff_cache/
