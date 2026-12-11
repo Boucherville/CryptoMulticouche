@@ -1,5 +1,7 @@
 # AFKM-256 v1 — Adaptive Fractal Key Mesh
 
+[![CI](https://github.com/Boucherville/CryptoMulticouche/actions/workflows/ci.yml/badge.svg)](https://github.com/Boucherville/CryptoMulticouche/actions/workflows/ci.yml)
+
 Prototype expérimental de chiffrement par segments en Python.
 
 > ⚠️ **Prototype de recherche.** Ne pas utiliser pour protéger des données
