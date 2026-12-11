@@ -1,0 +1,12 @@
+# Propriétaire par défaut de tout le dépôt
+* @Boucherville
+
+# Code cryptographique et format de fichier : relecture obligatoire du propriétaire
+/afkm/crypto.py @Boucherville
+/afkm/ratchet.py @Boucherville
+/afkm/container.py @Boucherville
+/afkm/merkle.py @Boucherville
+
+# CI et politique de sécurité
+/.github/ @Boucherville
+/SECURITY.md @Boucherville
