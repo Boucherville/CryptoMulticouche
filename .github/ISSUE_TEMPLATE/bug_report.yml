@@ -1,0 +1,54 @@
+name: Rapport de bug
+description: Signaler un comportement incorrect d'AFKM-256
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Faille de sécurité ?** Ne la publiez pas ici : utilisez le
+        [signalement privé](https://github.com/Boucherville/CryptoMulticouche/security/advisories/new).
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Que se passe-t-il, et qu'attendiez-vous ?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Étapes pour reproduire
+      description: Commandes exactes lancées (sans clé ni donnée sensible).
+      placeholder: |
+        1. python afkm\main.py init
+        2. python afkm\main.py encrypt data\sample.txt
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Sortie complète
+      description: Message d'erreur ou trace d'appel.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version ou commit
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Version de Python
+      placeholder: "3.12"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Système d'exploitation
+      options: [Windows, Linux, macOS, Autre]
+    validations:
+      required: true
