@@ -1,9 +1,9 @@
 # Changelog
 
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
-Le projet n'a pas encore de version publiée ; tout est regroupé sous « Non publié ».
+Première version : prototype de recherche, non audité.
 
-## [Non publié]
+## [0.1.0] - 2026-12-11
 
 ### Ajouté
 - Chiffrement par segments de 1 Mo en AES-256-GCM, avec une clé par segment
