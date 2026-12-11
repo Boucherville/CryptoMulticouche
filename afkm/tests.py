@@ -133,22 +133,31 @@ def test_cli_files_use_successive_epochs(tmp_path: Path) -> None:
     import main
     from container import unpack
 
-    keys = tmp_path / "keys"
+    snd, rcp = tmp_path / "sender", tmp_path / "recipient"
+    main.main(["init", str(snd), str(rcp)])
+    assert [p.name for p in snd.iterdir()] == ["state.json"]
+    assert [p.name for p in rcp.iterdir()] == ["root.key"]
+    with pytest.raises(FileExistsError):
+        main.main(["init", str(snd), str(rcp)])
+
     files = []
     for i in range(3):
         f = tmp_path / f"f{i}.txt"
         f.write_bytes(os.urandom(2000))
         files.append(f)
-        main.main(["encrypt", str(f), str(keys)])
+        main.main(["encrypt", str(f), str(snd)])
     for i, f in enumerate(files):
         enc = f.with_name(f.name + ".afkm")
         assert unpack(enc.read_bytes())[0] == i
-        main.main(["decrypt", str(enc), str(keys)])
+        main.main(["decrypt", str(enc), str(rcp)])
         assert enc.with_suffix(".dec").read_bytes() == f.read_bytes()
+
     plain = tmp_path / "x.bin"
     plain.write_bytes(b"x")
-    main.main(["encrypt", str(plain), str(keys)])
-    out = main.cli_decrypt(plain.with_name("x.bin.afkm"), keys)
-    assert out.read_bytes() == b"x"
+    main.main(["encrypt", str(plain), str(snd)])
+    assert main.cli_decrypt(plain.with_name("x.bin.afkm"), rcp).read_bytes() == b"x"
     with pytest.raises(FileNotFoundError):
         main.cli_decrypt(plain.with_name("x.bin.afkm"), tmp_path / "nokeys")
+    # the sender directory alone cannot decrypt old files
+    with pytest.raises(FileNotFoundError):
+        main.cli_decrypt(files[0].with_name("f0.txt.afkm"), snd)

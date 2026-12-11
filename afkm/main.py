@@ -1,8 +1,9 @@
 """AFKM-256 CLI.
 
     main.py [FILE]                 demo: two files, two epochs, in memory
-    main.py encrypt FILE [KEYDIR]  write FILE.afkm, advance the ratchet
-    main.py decrypt FILE.afkm [KEYDIR]
+    main.py init [SENDER_DIR] [RECIPIENT_DIR]   root.key -> recipient, state.json -> sender
+    main.py encrypt FILE [SENDER_DIR]           write FILE.afkm, advance the ratchet
+    main.py decrypt FILE.afkm [RECIPIENT_DIR]
 """
 import json
 import sys
@@ -14,7 +15,8 @@ from cryptography.exceptions import InvalidTag
 from ratchet import RatchetState, key_at
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_KEYDIR = ROOT / "keys"
+SENDER_DIR = ROOT / "keys" / "sender"
+RECIPIENT_DIR = ROOT / "keys" / "recipient"
 
 
 def encrypt_file(data: bytes, state: RatchetState) -> bytes:
@@ -58,32 +60,36 @@ def demo(path: str | None) -> None:
     print("Encryption completed.")
 
 
-def _load(keydir: Path, create: bool) -> tuple[bytes, RatchetState]:
-    root_f, state_f = keydir / "root.key", keydir / "state.json"
-    if not root_f.exists():
-        if not create:
-            raise FileNotFoundError(f"No root key in {keydir}")
-        keydir.mkdir(parents=True, exist_ok=True)
-        root = generate_root_key()
-        root_f.write_text(root.hex())
-        state_f.write_text(json.dumps({"epoch": 0, "key": root.hex()}))
-    root = bytes.fromhex(root_f.read_text())
-    s = json.loads(state_f.read_text())
-    return root, RatchetState(s["epoch"], bytes.fromhex(s["key"]))
+def _save_state(sender_dir: Path, state: RatchetState) -> None:
+    (sender_dir / "state.json").write_text(json.dumps({"epoch": state.epoch, "key": state.key.hex()}))
 
 
-def cli_encrypt(src: Path, keydir: Path) -> Path:
-    _, state = _load(keydir, create=True)
+def cli_init(sender_dir: Path, recipient_dir: Path) -> None:
+    """Generate root0: the recipient keeps it, the sender keeps only the ratchet state."""
+    if (sender_dir / "state.json").exists() or (recipient_dir / "root.key").exists():
+        raise FileExistsError("Keys already initialised; refusing to overwrite")
+    sender_dir.mkdir(parents=True, exist_ok=True)
+    recipient_dir.mkdir(parents=True, exist_ok=True)
+    root = generate_root_key()
+    (recipient_dir / "root.key").write_text(root.hex())
+    _save_state(sender_dir, RatchetState.new(root))
+    print(f"Sender state: {sender_dir / 'state.json'}")
+    print(f"Recipient key: {recipient_dir / 'root.key'}")
+
+
+def cli_encrypt(src: Path, sender_dir: Path) -> Path:
+    s = json.loads((sender_dir / "state.json").read_text())
+    state = RatchetState(s["epoch"], bytes.fromhex(s["key"]))
     epoch = state.epoch
     out = src.with_name(src.name + ".afkm")
     out.write_bytes(encrypt_file(src.read_bytes(), state))
-    (keydir / "state.json").write_text(json.dumps({"epoch": state.epoch, "key": state.key.hex()}))
+    _save_state(sender_dir, state)
     print(f"{out} (epoch {epoch}; ratchet now at {state.epoch})")
     return out
 
 
-def cli_decrypt(src: Path, keydir: Path) -> Path:
-    root, _ = _load(keydir, create=False)
+def cli_decrypt(src: Path, recipient_dir: Path) -> Path:
+    root = bytes.fromhex((recipient_dir / "root.key").read_text())
     out = src.with_suffix(".dec") if src.suffix == ".afkm" else src.with_name(src.name + ".dec")
     out.write_bytes(decrypt_blob(src.read_bytes(), root))
     print(out)
@@ -92,9 +98,13 @@ def cli_decrypt(src: Path, keydir: Path) -> Path:
 
 def main(argv: list[str] | None = None) -> None:
     args = sys.argv[1:] if argv is None else argv
-    if args and args[0] in ("encrypt", "decrypt") and len(args) >= 2:
-        keydir = Path(args[2]) if len(args) > 2 else DEFAULT_KEYDIR
-        (cli_encrypt if args[0] == "encrypt" else cli_decrypt)(Path(args[1]), keydir)
+    cmd, rest = (args[0], args[1:]) if args else ("", [])
+    if cmd == "init":
+        cli_init(Path(rest[0]) if rest else SENDER_DIR, Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR)
+    elif cmd == "encrypt" and rest:
+        cli_encrypt(Path(rest[0]), Path(rest[1]) if len(rest) > 1 else SENDER_DIR)
+    elif cmd == "decrypt" and rest:
+        cli_decrypt(Path(rest[0]), Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR)
     else:
         demo(args[0] if args else None)
 

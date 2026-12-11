@@ -34,16 +34,20 @@ pip install -r requirements.txt
 ```powershell
 python afkm\main.py                          # démo en mémoire (2 fichiers, 2 époques)
 python afkm\main.py data\bigfile.bin         # démo sur un fichier au choix
-python afkm\main.py encrypt data\sample.txt  # écrit data\sample.txt.afkm
+python afkm\main.py init                       # crée keys\sender\state.json et keys\recipient\root.key
+python afkm\main.py encrypt data\sample.txt    # écrit data\sample.txt.afkm
 python afkm\main.py decrypt data\sample.txt.afkm   # écrit data\sample.txt.dec
 ```
 
-Un dossier de clés optionnel peut être donné en dernier argument
-(défaut : `keys\`, ignoré par git).
+Chaque commande accepte un dossier en dernier argument :
+`init [DOSSIER_EMETTEUR] [DOSSIER_DESTINATAIRE]`, `encrypt FICHIER [DOSSIER_EMETTEUR]`,
+`decrypt FICHIER [DOSSIER_DESTINATAIRE]`. Par défaut : `keys\sender` et
+`keys\recipient` (ignorés par git).
 
-**Fonctionnement du ratchet** : `keys\root.key` contient `root0`
-(côté destinataire) et `keys\state.json` la clé de l'époque courante
-(côté émetteur). Chaque `encrypt` chiffre sous la clé de l'époque n, écrit
+**Fonctionnement du ratchet** : `recipient\root.key` contient `root0`
+(côté destinataire) et `sender\state.json` la clé de l'époque courante
+(côté émetteur). Après `init`, ces deux dossiers sont destinés à des machines
+différentes : l'émetteur ne peut pas déchiffrer les anciens fichiers. Chaque `encrypt` chiffre sous la clé de l'époque n, écrit
 n dans le conteneur, puis avance l'état à n+1 et écrase l'ancienne clé.
 `decrypt` relit n et dérive la clé par `key_at(root0, n)`. Un fichier
 chiffré à l'époque n ne s'ouvre donc pas avec la clé d'une autre époque.
@@ -97,9 +101,9 @@ Measure-Command { python afkm\main.py data\bigfile.bin }
 
 ## Limites connues
 
-- `root.key` et `state.json` sont stockés en clair dans le même dossier :
-  c'est une commodité de prototype. En pratique, l'émetteur ne doit garder
-  que l'état courant et le destinataire que `root0`, séparément.
+- `init` crée les deux dossiers côte à côte ; il faut ensuite déplacer
+  `keys\recipient` vers le destinataire (et le supprimer de la machine de
+  l'émetteur). Les clés sont stockées en clair, sans chiffrement par mot de passe.
 - L'écrasement de l'ancienne clé est un simple réécriture de fichier, sans
   effacement sécurisé du support.
 - Le décalage d'époque suppose que les deux côtés restent synchronisés ;
