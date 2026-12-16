@@ -1,0 +1,19 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+  categories:
+    - title: 🔐 Sécurité
+      labels: [security]
+    - title: ⚠️ Changements cassants (format .afkm, CLI)
+      labels: [breaking-change]
+    - title: ✨ Nouveautés
+      labels: [enhancement]
+    - title: 🐛 Corrections
+      labels: [bug]
+    - title: 📚 Documentation
+      labels: [documentation]
+    - title: 📦 Dépendances et CI
+      labels: [dependencies, github_actions]
+    - title: Autres changements
+      labels: ["*"]

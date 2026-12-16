@@ -1,0 +1,22 @@
+title: ""
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Pour tout sujet qui ne rentre pas dans une autre catégorie.
+        Une question d'usage va dans **Q&A**, une proposition dans **Ideas**,
+        un bug dans les [issues](https://github.com/Boucherville/CryptoMulticouche/issues/new/choose).
+        Une **faille de sécurité** ne doit jamais être publiée ici : utilisez le
+        [signalement privé](https://github.com/Boucherville/CryptoMulticouche/security/advisories/new).
+  - type: textarea
+    id: topic
+    attributes:
+      label: Sujet
+      description: De quoi voulez-vous discuter ?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Contexte
+      description: Informations utiles pour répondre (sans clé ni donnée sensible).
