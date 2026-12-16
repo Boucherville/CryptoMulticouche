@@ -1,0 +1,29 @@
+title: "[Question] "
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Pour une question d'usage ou de conception. Un bug va dans une issue ;
+        une **faille de sécurité** ne doit jamais être publiée ici : utilisez le
+        [signalement privé](https://github.com/Boucherville/CryptoMulticouche/security/advisories/new).
+  - type: textarea
+    id: question
+    attributes:
+      label: Votre question
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Contexte
+      description: Ce que vous avez essayé, la commande lancée, la version (sans clé ni donnée sensible).
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Avant de poster
+      options:
+        - label: J'ai lu le README et les limites connues
+          required: true
+        - label: Je n'ai collé aucune clé ni donnée sensible
+          required: true

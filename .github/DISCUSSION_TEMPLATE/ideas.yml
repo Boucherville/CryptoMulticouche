@@ -1,0 +1,44 @@
+title: "[Idée] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Pour explorer une idée avant d'en faire une issue. Une proposition
+        précise et prête à être implémentée va plutôt dans une
+        [demande de fonctionnalité](https://github.com/Boucherville/CryptoMulticouche/issues/new/choose).
+        Une **faille de sécurité** ne doit jamais être publiée ici : utilisez le
+        [signalement privé](https://github.com/Boucherville/CryptoMulticouche/security/advisories/new).
+  - type: textarea
+    id: idea
+    attributes:
+      label: Votre idée
+      description: Décrivez-la en quelques phrases.
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation
+      description: Quel problème ou quelle limite cela résoudrait-il ?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Domaine concerné
+      options:
+        - Primitives et dérivation de clés
+        - Ratchet
+        - Format de conteneur .afkm
+        - CLI et ergonomie
+        - Performance
+        - Documentation, CI ou outillage
+        - Autre
+    validations:
+      required: true
+  - type: textarea
+    id: open-questions
+    attributes:
+      label: Points ouverts
+      description: Compromis, risques de sécurité ou questions sur lesquels vous attendez des retours.

@@ -20,6 +20,7 @@ cd CryptoMulticouche
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt ruff bandit coverage mypy
+pip install pre-commit && pre-commit install   # optionnel : lance les contrôles à chaque commit
 ```
 
 Python 3.11+ est requis.
