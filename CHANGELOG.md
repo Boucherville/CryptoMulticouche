@@ -3,7 +3,7 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
-## [Non publié]
+## [0.3.0] - 2026-12-19
 
 > **Rupture de compatibilité** : nouveau format de conteneur `AFKM2` (signé). Les
 > fichiers `.afkm` de la 0.2.0 (`AFKM1`, non signés) sont refusés, et les fichiers de
@@ -26,7 +26,7 @@ Prototype de recherche, non audité.
 
 ### Corrigé
 - Documentation : le surcoût du conteneur était annoncé à 3 438 octets pour 100 Mo ;
-  il est de 3 246 octets (3 310 avec la signature).
+  il est de 3 246 octets (3 310 avec la signature en 0.3.0).
 
 ## [0.2.0] - 2026-12-19
 
