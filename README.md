@@ -15,8 +15,8 @@ Prototype expérimental de chiffrement par segments en Python.
 | HKDF-SHA256 | Dérive une clé distincte par segment depuis la clé racine | `afkm/crypto.py` |
 | AAD (index + nombre de segments) | Lie chaque segment à sa position : réordonner ou tronquer fait échouer l'authentification | `afkm/crypto.py` |
 | Arbre de Merkle (SHA-256) | Engagement d'intégrité sur `nonce‖ciphertext` de tous les segments, vérifiable sans clé | `afkm/merkle.py` |
-| Ratchet | Chaque fichier est chiffré à une *époque* n ; la clé d'époque avance à sens unique (HKDF) après chaque chiffrement | `afkm/ratchet.py` |
-| Fichiers de clés | `root.key` et `state.json` chiffrés par mot de passe (scrypt + AES-256-GCM), écriture atomique | `afkm/keystore.py` |
+| Ratchet (des deux côtés) | Chaque fichier est chiffré à une *époque* n ; l'émetteur et le destinataire font avancer leur clé à sens unique (HKDF) et **détruisent** les clés utilisées | `afkm/ratchet.py` |
+| Fichiers de clés | `state.json` (émetteur) et `recipient.json` (destinataire) chiffrés par mot de passe (scrypt + AES-256-GCM), écriture atomique | `afkm/keystore.py` |
 | Conteneur `.afkm` | En-tête (magic, époque, nb de segments, racine Merkle) + segments ; la racine est vérifiée avant tout déchiffrement | `afkm/container.py` |
 
 Les fichiers sont découpés en segments de 1 Mo.
@@ -37,33 +37,48 @@ pip install -r requirements.txt
 ```powershell
 python afkm\main.py                          # démo en mémoire (2 fichiers, 2 époques)
 python afkm\main.py data\bigfile.bin         # démo sur un fichier au choix
-python afkm\main.py init                       # crée keys\sender\state.json et keys\recipient\root.key
+python afkm\main.py init                       # crée keys\sender\state.json et keys\recipient\recipient.json
 python afkm\main.py encrypt data\sample.txt    # écrit data\sample.txt.afkm
-python afkm\main.py decrypt data\sample.txt.afkm   # écrit data\sample.txt.dec
+python afkm\main.py decrypt data\sample.txt.afkm   # écrit data\sample.txt.dec (UNE SEULE fois par fichier)
 ```
 
-**Mots de passe** : `root.key` et `state.json` sont chiffrés (scrypt, N=2^17,
+**Mots de passe** : `state.json` et `recipient.json` sont chiffrés (scrypt, N=2^17,
 puis AES-256-GCM). Chaque rôle a son propre mot de passe, demandé à la saisie
 (`init` le demande deux fois). Pour les scripts, les variables d'environnement
 `AFKM_SENDER_PASSWORD` et `AFKM_RECIPIENT_PASSWORD` le remplacent ; attention,
 une variable d'environnement est lisible par les autres processus de la session.
 Un mauvais mot de passe ne modifie rien. Les fichiers de clés des versions
-précédentes (en clair) doivent être recréés avec `init`.
+précédentes (en clair, ou `root.key`) doivent être recréés avec `init`.
 
 Chaque commande accepte un dossier en dernier argument :
 `init [DOSSIER_EMETTEUR] [DOSSIER_DESTINATAIRE]`, `encrypt FICHIER [DOSSIER_EMETTEUR]`,
 `decrypt FICHIER [DOSSIER_DESTINATAIRE]`. Par défaut : `keys\sender` et
 `keys\recipient` (ignorés par git).
 
-**Fonctionnement du ratchet** : `recipient\root.key` contient `root0`
-(côté destinataire) et `sender\state.json` la clé de l'époque courante
-(côté émetteur). Après `init`, ces deux dossiers sont destinés à des machines
-différentes : l'émetteur ne peut pas déchiffrer les anciens fichiers. Chaque `encrypt` chiffre sous la clé de l'époque n, écrit
-n dans le conteneur, puis avance l'état à n+1 et écrase l'ancienne clé.
-`decrypt` relit n et dérive la clé par `key_at(root0, n)`. La racine Merkle est
-vérifiée en une première passe (sans clé), puis le déchiffrement se fait segment
-par segment vers un fichier temporaire, renommé seulement en cas de succès. Un fichier
-chiffré à l'époque n ne s'ouvre donc pas avec la clé d'une autre époque.
+**Fonctionnement du ratchet** : `init` génère `root0`, la clé de l'époque 0, et
+chaque côté n'en garde que son propre état (`sender\state.json`,
+`recipient\recipient.json`). Après `init`, ces deux dossiers sont destinés à des
+machines différentes.
+
+- **Émetteur** : chaque `encrypt` chiffre sous la clé de l'époque n, écrit n dans
+  le conteneur, avance l'état à n+1 et détruit la clé n.
+- **Destinataire** : il garde la clé de la prochaine époque attendue, plus les clés
+  des époques sautées (fichiers reçus dans le désordre, au plus 1 000). `decrypt`
+  authentifie le fichier, puis **détruit** la clé de son époque. Conséquences :
+  - un fichier **ne peut être déchiffré qu'une fois** : conservez le résultat
+    `.dec`, la clé n'existe plus ensuite (le rejeu est refusé) ;
+  - le vol de `recipient.json` n'ouvre pas les fichiers déjà déchiffrés ; il
+    ouvre ceux qui ne le sont pas encore (et les époques sautées) ;
+  - l'ordre est libre : déchiffrer l'époque 5 avant la 2 garde la clé de la 2 ;
+  - un écart de plus de 1 000 époques est refusé (le numéro d'époque de l'en-tête
+    n'est pas authentifié avant le déchiffrement : il ne doit pas pouvoir brûler vos clés).
+- **Ordre des écritures au déchiffrement** : le clair est écrit dans `FICHIER.dec.tmp`,
+  l'état (clé détruite) est enregistré, puis le fichier est renommé. Si le renommage
+  échoue après coup, le clair reste dans `FICHIER.dec.tmp` : renommez-le à la main.
+
+La racine Merkle est vérifiée en une première passe (sans clé), puis le
+déchiffrement se fait segment par segment. Un fichier chiffré à l'époque n ne
+s'ouvre pas avec la clé d'une autre époque.
 
 Sortie de la démo :
 
@@ -72,6 +87,8 @@ Generating root key...
 Encrypting segments...
 Building Merkle tree...
 Epochs: 0 -> 1 (sender now at 2)
+Recipient decrypted both (next epoch 2, keys kept: 0).
+Replay rejected: epoch 0 key destroyed.
 Wrong-epoch key rejected (InvalidTag).
 Encryption completed.
 ```
@@ -131,8 +148,10 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
 
 ## Limites connues
 
-- **Le ratchet protège l'émetteur, pas le destinataire** : qui vole `root0`
-  ouvre tous les fichiers. Détails et autres limites : [THREAT_MODEL.md](THREAT_MODEL.md).
+- **Déchiffrement unique** : la clé d'un fichier est détruite après usage ; perdre
+  le `.dec` avant de l'avoir sauvegardé, c'est perdre le fichier. Détails et autres
+  limites : [THREAT_MODEL.md](THREAT_MODEL.md).
+- Au-delà de 1 000 clés d'époques sautées, les plus anciennes sont détruites.
 - `init` crée les deux dossiers côte à côte ; il faut ensuite déplacer
   `keys\recipient` vers le destinataire (et le supprimer de la machine de
   l'émetteur). Un mot de passe faible reste attaquable par force brute si le
@@ -151,7 +170,7 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
 ## Pistes pour la v2
 
 ML-KEM-1024, BLAKE3, signatures Ed25519, compression, multi-threading,
-ratchet côté destinataire (voir `THREAT_MODEL.md`).
+signature de l'origine (Ed25519), clés publiques à usage unique.
 
 ## Licence
 

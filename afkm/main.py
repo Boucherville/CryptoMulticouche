@@ -1,7 +1,7 @@
 """AFKM-256 CLI.
 
     main.py [FILE]                 demo: two files, two epochs, in memory
-    main.py init [SENDER_DIR] [RECIPIENT_DIR]   root.key -> recipient, state.json -> sender
+    main.py init [SENDER_DIR] [RECIPIENT_DIR]   state.json -> sender, recipient.json -> recipient
                                                 (both password-protected; prompt, or
                                                 AFKM_SENDER_PASSWORD / AFKM_RECIPIENT_PASSWORD)
     main.py encrypt FILE [SENDER_DIR]           write FILE.afkm, advance the ratchet
@@ -17,7 +17,7 @@ from container import decrypt_stream, pack, unpack, write_stream
 from crypto import decrypt_data, encrypt_data, generate_root_key
 from cryptography.exceptions import InvalidTag
 from keystore import seal, unseal, write_atomic
-from ratchet import RatchetState, key_at
+from ratchet import RatchetState, RecipientState, key_at
 
 ROOT = Path(__file__).resolve().parent.parent
 SENDER_DIR = ROOT / "keys" / "sender"
@@ -31,29 +31,37 @@ def encrypt_file(data: bytes, state: RatchetState) -> bytes:
     return blob
 
 
-def decrypt_blob(blob: bytes, root0: bytes) -> bytes:
-    epoch, segments = unpack(blob)
-    return decrypt_data(key_at(root0, epoch), segments)
-
-
 def demo(path: str | None) -> None:
     data = Path(path or ROOT / "data" / "sample.txt").read_bytes()
 
     print("Generating root key...")
     root0 = generate_root_key()
-    state = RatchetState.new(root0)
+    sender, recipient = RatchetState.new(root0), RecipientState.new(root0)
 
     print("Encrypting segments...")
-    blob0 = encrypt_file(data, state)
-    blob1 = encrypt_file(data, state)
+    blob0 = encrypt_file(data, sender)
+    blob1 = encrypt_file(data, sender)
 
     print("Building Merkle tree...")
-    print(f"Epochs: {unpack(blob0)[0]} -> {unpack(blob1)[0]} (sender now at {state.epoch})")
+    print(f"Epochs: {unpack(blob0)[0]} -> {unpack(blob1)[0]} (sender now at {sender.epoch})")
 
-    if decrypt_blob(blob0, root0) != data or decrypt_blob(blob1, root0) != data:
-        raise RuntimeError("Round-trip verification failed")
+    # Out of order: epoch 1 first (epoch 0's key is kept as a skipped key), then epoch 0.
+    for blob in (blob1, blob0):
+        epoch, segments = unpack(blob)
+        if decrypt_data(recipient.candidate(epoch), segments) != data:
+            raise RuntimeError("Round-trip verification failed")
+        recipient.consume(epoch)
+    print(f"Recipient decrypted both (next epoch {recipient.next_epoch}, keys kept: {len(recipient.skipped)}).")
 
-    # Epoch binding: the epoch-1 key must not open epoch-0 data.
+    # Forward secrecy and replay: the keys of decrypted files are gone.
+    try:
+        recipient.candidate(0)
+    except ValueError:
+        print("Replay rejected: epoch 0 key destroyed.")
+    else:
+        raise RuntimeError("Destroyed key still available")
+
+    # Epoch binding: another epoch's key must not open this data.
     _, segs0 = unpack(blob0)
     try:
         decrypt_data(key_at(root0, 1), segs0)
@@ -82,17 +90,21 @@ def _save_state(sender_dir: Path, state: RatchetState, password: str) -> None:
     write_atomic(sender_dir / "state.json", seal(payload, password))
 
 
+def _save_recipient(recipient_dir: Path, state: RecipientState, password: str) -> None:
+    write_atomic(recipient_dir / "recipient.json", seal(json.dumps(state.to_dict()).encode(), password))
+
+
 def cli_init(sender_dir: Path, recipient_dir: Path, sender_pw: str, recipient_pw: str) -> None:
-    """Generate root0: the recipient keeps it, the sender keeps only the ratchet state."""
-    if (sender_dir / "state.json").exists() or (recipient_dir / "root.key").exists():
+    """Generate root0 (the key of epoch 0): each side then keeps only its own ratchet state."""
+    if (sender_dir / "state.json").exists() or (recipient_dir / "recipient.json").exists():
         raise FileExistsError("Keys already initialised; refusing to overwrite")
     sender_dir.mkdir(parents=True, exist_ok=True)
     recipient_dir.mkdir(parents=True, exist_ok=True)
     root = generate_root_key()
-    write_atomic(recipient_dir / "root.key", seal(root, recipient_pw))
+    _save_recipient(recipient_dir, RecipientState.new(root), recipient_pw)
     _save_state(sender_dir, RatchetState.new(root), sender_pw)
     print(f"Sender state: {sender_dir / 'state.json'}")
-    print(f"Recipient key: {recipient_dir / 'root.key'}")
+    print(f"Recipient state: {recipient_dir / 'recipient.json'}")
 
 
 def _tmp(path: Path) -> Path:
@@ -122,17 +134,37 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
 
 
 def cli_decrypt(src: Path, recipient_dir: Path, password: str) -> Path:
-    root = unseal((recipient_dir / "root.key").read_bytes(), password)
+    """Decrypt once: the epoch key is destroyed afterwards (forward secrecy, no replay).
+
+    Order matters: authenticate everything into a temp file, then persist the
+    state with the key removed, then publish the plaintext. A crash after the
+    state is saved leaves the plaintext in OUT.tmp rather than losing it.
+    """
+    state = RecipientState.from_dict(
+        json.loads(unseal((recipient_dir / "recipient.json").read_bytes(), password))
+    )
     out = src.with_suffix(".dec") if src.suffix == ".afkm" else src.with_name(src.name + ".dec")
     tmp = _tmp(out)
+    used: list[int] = []
+
+    def key_for(epoch: int) -> bytes:
+        used.append(epoch)
+        return state.candidate(epoch)  # read-only: the epoch field is not authenticated yet
+
+    keep_tmp = False
     try:
         with src.open("rb") as fin, tmp.open("wb") as fout:
-            decrypt_stream(fin, fout, lambda epoch: key_at(root, epoch))
+            decrypt_stream(fin, fout, key_for)
+        state.consume(used[0])
+        _save_recipient(recipient_dir, state, password)
+        keep_tmp = True  # the key is gone now: never delete the only copy of the plaintext
         os.replace(tmp, out)
+        keep_tmp = False
     except InvalidTag as e:
         raise ValueError("Authentication failed: wrong key or tampered file") from e
     finally:
-        tmp.unlink(missing_ok=True)
+        if not keep_tmp:
+            tmp.unlink(missing_ok=True)
     print(out)
     return out
 

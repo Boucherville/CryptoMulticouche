@@ -18,7 +18,17 @@ Première version : prototype de recherche, non audité.
   d'authentification ne laisse aucun fichier partiel.
 - Longueur de segment bornée (64 Mo) à la lecture d'un conteneur non fiable.
 
+- **Ratchet côté destinataire** (`RecipientState`) : la clé d'un fichier est
+  détruite après son déchiffrement (confidentialité persistante contre le vol de
+  l'état du destinataire, rejeu refusé). Les fichiers peuvent arriver dans le
+  désordre (clés sautées conservées, 1 000 au plus) ; écart d'époque limité à 1 000.
+  Le clair est publié seulement après l'enregistrement de l'état ; en cas d'échec
+  du renommage il reste dans `*.dec.tmp`.
+
 ### Modifié
+- **Rupture** : le destinataire ne conserve plus `root0` : `recipient\root.key`
+  est remplacé par `recipient\recipient.json`, et **un fichier ne se déchiffre
+  qu'une fois**. Recréer les clés avec `init`.
 - **Rupture** : les fichiers de clés en clair de la 0.1.0 ne sont plus lus ;
   recréer les clés avec `init`.
 - `encrypt` enregistre l'état du ratchet avant d'écrire le fichier chiffré.

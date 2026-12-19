@@ -95,6 +95,7 @@ def test_main_end_to_end(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "Encryption completed." in out
     assert "Wrong-epoch key rejected" in out
+    assert "Replay rejected" in out
 
 
 def test_container_roundtrip_and_tamper() -> None:
@@ -189,7 +190,7 @@ def test_cli_files_use_successive_epochs(tmp_path: Path, fast_scrypt: None) -> N
     snd, rcp = tmp_path / "sender", tmp_path / "recipient"
     main.main(["init", str(snd), str(rcp)])
     assert [p.name for p in snd.iterdir()] == ["state.json"]
-    assert [p.name for p in rcp.iterdir()] == ["root.key"]
+    assert [p.name for p in rcp.iterdir()] == ["recipient.json"]
     assert b"epoch" not in (snd / "state.json").read_bytes()  # sealed, not plaintext
     with pytest.raises(FileExistsError):
         main.main(["init", str(snd), str(rcp)])
@@ -380,3 +381,186 @@ def test_cli_encrypt_missing_source_keeps_epoch(tmp_path: Path, fast_scrypt: Non
     with pytest.raises(FileNotFoundError):
         main.main(["encrypt", str(tmp_path / "nope.txt"), str(snd)])
     assert (snd / "state.json").read_bytes() == before
+
+
+def test_recipient_state_in_order_and_destroys_keys() -> None:
+    from ratchet import RatchetState, RecipientState
+
+    root = generate_root_key()
+    snd, rcp = RatchetState.new(root), RecipientState.new(root)
+    keys = []
+    for _ in range(3):
+        keys.append(snd.key)
+        snd.advance()
+    for e in range(3):
+        assert rcp.candidate(e) == keys[e]
+        assert rcp.candidate(e) == keys[e]  # candidate() never mutates
+        rcp.consume(e)
+    assert rcp.next_epoch == 3 and rcp.skipped == {} and rcp.key == snd.key
+    for e in range(3):
+        with pytest.raises(ValueError, match="already used"):
+            rcp.candidate(e)
+    blob = str(rcp.to_dict())
+    assert not any(k.hex() in blob for k in keys)  # old keys are nowhere in the state
+
+
+def test_recipient_state_out_of_order_and_limits() -> None:
+    from ratchet import MAX_SKIP, RatchetState, RecipientState
+
+    root = generate_root_key()
+    snd, rcp = RatchetState.new(root), RecipientState.new(root)
+    keys = []
+    for _ in range(5):
+        keys.append(snd.key)
+        snd.advance()
+    assert rcp.candidate(3) == keys[3]
+    rcp.consume(3)  # jump ahead: keys 0..2 are kept as skipped
+    assert sorted(rcp.skipped) == [0, 1, 2] and rcp.next_epoch == 4
+    assert rcp.candidate(1) == keys[1]
+    rcp.consume(1)
+    assert sorted(rcp.skipped) == [0, 2]
+    with pytest.raises(ValueError, match="already used"):
+        rcp.candidate(1)
+    with pytest.raises(ValueError, match="too far ahead"):
+        rcp.candidate(rcp.next_epoch + MAX_SKIP + 1)
+    assert rcp.candidate(rcp.next_epoch + MAX_SKIP)  # the boundary is accepted
+
+
+def test_recipient_state_prunes_oldest_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ratchet
+
+    monkeypatch.setattr(ratchet, "MAX_SKIPPED_KEYS", 3)
+    rcp = ratchet.RecipientState.new(generate_root_key())
+    rcp.consume(6)  # skips 0..5, only the newest 3 survive
+    assert sorted(rcp.skipped) == [3, 4, 5]
+    with pytest.raises(ValueError, match="already used"):
+        rcp.candidate(0)
+
+
+def test_recipient_state_serialization() -> None:
+    from ratchet import RecipientState
+
+    rcp = RecipientState.new(generate_root_key())
+    rcp.consume(2)
+    assert RecipientState.from_dict(rcp.to_dict()) == rcp
+    good = rcp.to_dict()
+    bad_cases: list[object] = [
+        None,
+        {},
+        {**good, "next": -1},
+        {**good, "next": True},
+        {**good, "key": "00"},
+        {**good, "key": "zz"},
+        {**good, "skipped": []},
+        {**good, "skipped": {"9": "00" * 32}},  # epoch not below `next`
+        {**good, "skipped": {"0": "00"}},
+    ]
+    for bad in bad_cases:
+        with pytest.raises(ValueError, match="Invalid recipient state"):
+            RecipientState.from_dict(bad)
+
+
+def _cli_setup(tmp_path: Path, n: int) -> tuple[Path, Path, list[Path], list[bytes]]:
+    import main
+
+    snd, rcp = tmp_path / "sender", tmp_path / "recipient"
+    main.main(["init", str(snd), str(rcp)])
+    encs, plains = [], []
+    for i in range(n):
+        f = tmp_path / f"f{i}.txt"
+        f.write_bytes(os.urandom(2500))
+        plains.append(f.read_bytes())
+        main.main(["encrypt", str(f), str(snd)])
+        encs.append(tmp_path / f"f{i}.txt.afkm")
+    return snd, rcp, encs, plains
+
+
+def test_cli_decrypts_only_once_and_out_of_order(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    _, rcp, encs, plains = _cli_setup(tmp_path, 3)
+    for i in (2, 0, 1):  # out of order
+        main.main(["decrypt", str(encs[i]), str(rcp)])
+        assert encs[i].with_suffix(".dec").read_bytes() == plains[i]
+    before = (rcp / "recipient.json").read_bytes()
+    encs[1].with_suffix(".dec").unlink()
+    with pytest.raises(SystemExit, match="already used"):  # replay
+        main.main(["decrypt", str(encs[1]), str(rcp)])
+    assert (rcp / "recipient.json").read_bytes() == before
+    assert not encs[1].with_suffix(".dec").exists()
+
+
+def test_cli_stolen_recipient_state_cannot_open_decrypted_files(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    _, rcp, encs, _ = _cli_setup(tmp_path, 2)
+    main.main(["decrypt", str(encs[0]), str(rcp)])
+    stolen = (rcp / "recipient.json").read_bytes()  # attacker copies the state now
+    attacker = tmp_path / "attacker"
+    attacker.mkdir()
+    (attacker / "recipient.json").write_bytes(stolen)
+    with pytest.raises(SystemExit, match="already used"):
+        main.main(["decrypt", str(encs[0]), str(attacker)])  # epoch 0 is gone
+    main.main(["decrypt", str(encs[1]), str(attacker)])  # not yet decrypted: still exposed
+
+
+def test_cli_forged_epoch_does_not_burn_keys(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    _, rcp, encs, plains = _cli_setup(tmp_path, 2)
+    state_before = (rcp / "recipient.json").read_bytes()
+    good = encs[0].read_bytes()
+    for fake_epoch in (5, 10**9):
+        forged = bytearray(good)
+        forged[6:10] = fake_epoch.to_bytes(4, "big")  # epoch is not covered by the Merkle root
+        encs[0].write_bytes(bytes(forged))
+        with pytest.raises(SystemExit, match="Authentication failed|too far ahead"):
+            main.main(["decrypt", str(encs[0]), str(rcp)])
+        assert (rcp / "recipient.json").read_bytes() == state_before
+    encs[0].write_bytes(good)  # the genuine file still works afterwards
+    main.main(["decrypt", str(encs[0]), str(rcp)])
+    assert encs[0].with_suffix(".dec").read_bytes() == plains[0]
+
+
+def _fail_replace_for(monkeypatch: pytest.MonkeyPatch, suffix: str) -> None:
+    real = os.replace
+
+    def flaky(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if str(dst).endswith(suffix):
+            raise OSError("disk error")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky)
+
+
+def test_cli_keeps_plaintext_if_publishing_fails(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    _, rcp, encs, plains = _cli_setup(tmp_path, 1)
+    with monkeypatch.context() as m:
+        _fail_replace_for(m, ".dec")  # the state is saved, then publishing fails
+        with pytest.raises(OSError, match="disk error"):
+            main.main(["decrypt", str(encs[0]), str(rcp)])
+    # The key was destroyed, so the plaintext must survive in the temp file.
+    assert (tmp_path / "f0.txt.dec.tmp").read_bytes() == plains[0]
+    with pytest.raises(SystemExit, match="already used"):
+        main.main(["decrypt", str(encs[0]), str(rcp)])
+
+
+def test_cli_state_save_failure_keeps_key_and_cleans_up(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    _, rcp, encs, plains = _cli_setup(tmp_path, 1)
+    before = (rcp / "recipient.json").read_bytes()
+    with monkeypatch.context() as m:
+        _fail_replace_for(m, "recipient.json")
+        with pytest.raises(OSError, match="disk error"):
+            main.main(["decrypt", str(encs[0]), str(rcp)])
+    assert (rcp / "recipient.json").read_bytes() == before
+    assert not list(tmp_path.glob("*.dec*"))  # no plaintext left behind
+    main.main(["decrypt", str(encs[0]), str(rcp)])  # retry works: the key was not destroyed
+    assert encs[0].with_suffix(".dec").read_bytes() == plains[0]

@@ -2,7 +2,8 @@
 
 > Hypothèses de travail à confirmer ou corriger. Elles décrivent l'usage visé :
 > un émetteur chiffre des fichiers (sauvegarde, transfert) pour un destinataire
-> qui détient la clé racine `root0`.
+> qui détient son propre état de ratchet (les deux côtés partent de la même clé
+> racine `root0`, puis divergent).
 
 ## Ce qu'AFKM protège
 
@@ -12,20 +13,29 @@
 | Modification d'un segment | Tag GCM ; racine Merkle de l'en-tête |
 | Réordonnancement ou troncature des segments | Index et nombre de segments dans l'AAD |
 | Vol des fichiers de clés sur le disque (sans le mot de passe) | scrypt (N=2^17) + AES-256-GCM, paramètres authentifiés |
+| Vol de l'état du destinataire **après** déchiffrement | La clé d'un fichier est détruite dès qu'il est déchiffré : les fichiers déjà déchiffrés restent illisibles |
+| Rejeu d'un fichier déjà déchiffré | Refusé (clé détruite) |
+| Faux numéro d'époque dans l'en-tête | Non authentifié : la clé candidate est calculée sans toucher à l'état, qui n'avance qu'après authentification ; écart limité à 1 000 |
 | Vol de l'état de l'émetteur **après** l'envoi | Les fichiers des époques déjà passées restent illisibles : l'état ne contient que la clé de l'époque courante, et le ratchet est à sens unique |
 
 ## Ce qu'AFKM ne protège pas
 
-- **Vol de `root0` chez le destinataire** : tous les fichiers de toutes les
-  époques s'ouvrent. Le ratchet ne protège que contre la compromission de
-  l'émetteur, pas du destinataire.
+- **Fichiers reçus mais pas encore déchiffrés** : leur clé est encore dans
+  `recipient.json` (ainsi que celle des époques sautées, jusqu'à 1 000). Le vol de
+  cet état les ouvre. Déchiffrer à réception réduit la fenêtre.
+- **Déchiffrement unique** : un fichier ne se déchiffre qu'une fois. Perdre le
+  résultat avant de l'avoir sauvegardé, c'est perdre le fichier. Un crash entre
+  l'enregistrement de l'état et le renommage laisse le clair dans `*.dec.tmp`.
+- **Destinataire malveillant ou compromis avant réception** : il détient les clés
+  des époques futures et peut en dériver de nouvelles.
 - **Authenticité de l'origine** : la clé est symétrique. Le destinataire (ou
-  quiconque détient `root0`) peut fabriquer un fichier valide « de la part » de
+  quiconque détient l'état du destinataire) peut fabriquer un fichier valide « de la part » de
   l'émetteur. Pas de non-répudiation.
-- **Rejeu et retour en arrière** : rien n'empêche de présenter un ancien
-  fichier valide ou de restaurer un ancien état d'émetteur (la clé d'une époque
-  passée serait alors réutilisée ; les nonces restent aléatoires, mais la
-  garantie d'« une époque = un fichier » disparaît).
+- **Retour en arrière de l'émetteur** : restaurer une ancienne sauvegarde de
+  `state.json` réutilise la clé d'une époque déjà passée (les nonces restent
+  aléatoires, mais la garantie « une époque = un fichier » disparaît). Le
+  destinataire refusera alors le deuxième fichier de cette époque, ce qui rend le
+  problème visible.
 - **Machine compromise pendant l'usage** : logiciel malveillant, lecture de la
   mémoire, enregistreur de frappe.
 - **Mot de passe faible ou volé** : les clés au repos sont chiffrées (scrypt +
@@ -43,8 +53,8 @@
    à la lecture ; la source est lue sur disque, pas depuis un tube).
 3. ~~Écriture atomique de l'état du ratchet~~ (fait : état écrit avant le fichier
    chiffré, remplacement atomique ; un crash peut sauter une époque, jamais la réutiliser).
-4. Décider du ratchet côté destinataire (confidentialité persistante réelle) ou
-   assumer l'asymétrie ci-dessus.
+4. ~~Ratchet côté destinataire~~ (fait : clé détruite après usage, clés sautées
+   conservées, rejeu refusé).
 5. Signer l'origine (Ed25519) si l'authenticité compte.
 6. Audit cryptographique indépendant.
 

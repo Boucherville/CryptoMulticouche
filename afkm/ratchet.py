@@ -30,3 +30,74 @@ class RatchetState:
     def advance(self) -> None:
         self.key = ratchet(self.key)
         self.epoch += 1
+
+
+MAX_SKIP = 1000  # largest forward jump accepted from an (unauthenticated) epoch field
+MAX_SKIPPED_KEYS = 1000  # skipped keys kept for out-of-order files; oldest are destroyed first
+
+
+@dataclass
+class RecipientState:
+    """Recipient side: the key of the next expected epoch plus keys of skipped epochs.
+
+    A key is destroyed as soon as its file has been decrypted, so a stolen state
+    cannot open files that were already decrypted (forward secrecy), and a file
+    can be decrypted only once (no replay).
+    """
+
+    next_epoch: int
+    key: bytes
+    skipped: dict[int, bytes]
+
+    @classmethod
+    def new(cls, root: bytes) -> "RecipientState":
+        return cls(0, root, {})
+
+    def candidate(self, epoch: int) -> bytes:
+        """Key for `epoch` WITHOUT changing the state (the epoch field is not yet authenticated)."""
+        if epoch in self.skipped:
+            return self.skipped[epoch]
+        if epoch < self.next_epoch:
+            raise ValueError(f"Epoch {epoch} already used, or its key was destroyed")
+        if epoch - self.next_epoch > MAX_SKIP:
+            raise ValueError(f"Epoch {epoch} is too far ahead of {self.next_epoch}")
+        return key_at(self.key, epoch - self.next_epoch)
+
+    def consume(self, epoch: int) -> None:
+        """Call only after the file of `epoch` authenticated: destroys that key."""
+        if epoch in self.skipped:
+            del self.skipped[epoch]
+            return
+        self.candidate(epoch)  # same checks as above
+        key = self.key
+        for e in range(self.next_epoch, epoch):
+            self.skipped[e] = key
+            key = ratchet(key)
+        self.key = ratchet(key)  # the key of `epoch` itself is dropped
+        self.next_epoch = epoch + 1
+        for old in sorted(self.skipped)[: max(0, len(self.skipped) - MAX_SKIPPED_KEYS)]:
+            del self.skipped[old]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "next": self.next_epoch,
+            "key": self.key.hex(),
+            "skipped": {str(e): k.hex() for e, k in self.skipped.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, d: object) -> "RecipientState":
+        try:
+            if not isinstance(d, dict):
+                raise TypeError("not a mapping")
+            nxt, key, skipped = d["next"], bytes.fromhex(d["key"]), d["skipped"]
+            if not isinstance(nxt, int) or isinstance(nxt, bool) or nxt < 0:
+                raise ValueError("bad epoch")
+            if len(key) != 32 or not isinstance(skipped, dict):
+                raise ValueError("bad key")
+            sk = {int(e): bytes.fromhex(k) for e, k in skipped.items()}
+            if any(not 0 <= e < nxt or len(k) != 32 for e, k in sk.items()):
+                raise ValueError("bad skipped key")
+        except (KeyError, ValueError, TypeError) as e:
+            raise ValueError("Invalid recipient state") from e
+        return cls(nxt, key, sk)
