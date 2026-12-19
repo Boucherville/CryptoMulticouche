@@ -252,3 +252,131 @@ def test_get_password(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("getpass.getpass", lambda _p: "")
     with pytest.raises(ValueError, match="Empty password"):
         main.get_password("sender")
+
+
+def _stream_encrypt(key: bytes, data: bytes, epoch: int = 0, seg: int = 1000) -> bytes:
+    import io
+
+    from container import write_stream
+
+    out = io.BytesIO()
+    write_stream(io.BytesIO(data), out, key, epoch, len(data), seg)
+    return out.getvalue()
+
+
+def _stream_decrypt(blob: bytes, key: bytes) -> bytes:
+    import io
+
+    from container import decrypt_stream
+
+    out = io.BytesIO()
+    decrypt_stream(io.BytesIO(blob), out, lambda _e: key)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("size", [0, 1, 999, 1000, 1001, 5000])
+def test_stream_roundtrip_and_matches_in_memory_format(size: int) -> None:
+    from container import unpack
+
+    k, data = generate_root_key(), os.urandom(size)
+    blob = _stream_encrypt(k, data, epoch=3)
+    assert _stream_decrypt(blob, k) == data
+    epoch, segs = unpack(blob)  # same on-disk format as pack()/unpack()
+    assert epoch == 3 and decrypt_data(k, segs) == data
+
+
+def test_stream_rejects_corruption() -> None:
+    import io
+
+    from container import pack, unpack, verify_stream
+
+    k = generate_root_key()
+    blob = _stream_encrypt(k, os.urandom(3000))
+    for bad in (blob[:-1], blob + b"x", b"junk" * 20, b"short"):
+        with pytest.raises(ValueError):
+            verify_stream(io.BytesIO(bad))
+    flipped = bytearray(blob)
+    flipped[-1] ^= 1
+    with pytest.raises(ValueError, match="Merkle"):
+        verify_stream(io.BytesIO(bytes(flipped)))
+    # A consistent Merkle root does not bypass GCM authentication.
+    epoch, segs = unpack(blob)
+    nc, ct = segs[0]
+    segs[0] = (nc, bytes([ct[0] ^ 1]) + ct[1:])
+    with pytest.raises(InvalidTag):
+        _stream_decrypt(pack(epoch, segs), k)
+    # Oversized length field is refused before any allocation.
+    huge = bytearray(blob)
+    huge[46 + 12:46 + 16] = (2**31).to_bytes(4, "big")
+    with pytest.raises(ValueError, match="too large"):
+        verify_stream(io.BytesIO(bytes(huge)))
+
+
+def test_stream_detects_source_changing() -> None:
+    import io
+
+    from container import write_stream
+
+    k = generate_root_key()
+    with pytest.raises(ValueError, match="changed"):
+        write_stream(io.BytesIO(b"a" * 10), io.BytesIO(), k, 0, 20, 8)  # shorter than announced
+    with pytest.raises(ValueError, match="changed"):
+        write_stream(io.BytesIO(b"a" * 30), io.BytesIO(), k, 0, 20, 8)  # longer than announced
+
+
+def test_stream_memory_is_bounded(tmp_path: Path) -> None:
+    import io
+    import tracemalloc
+
+    from container import decrypt_stream, write_stream
+
+    class Zeros(io.RawIOBase):
+        def __init__(self, n: int) -> None:
+            self.left = n
+
+        def read(self, size: int = -1) -> bytes:
+            n = min(size, self.left)
+            self.left -= n
+            return bytes(n)
+
+    k, size = generate_root_key(), 16 * 1024 * 1024
+    tracemalloc.start()
+    with (tmp_path / "enc").open("w+b") as enc, (tmp_path / "dec").open("w+b") as dec:
+        write_stream(Zeros(size), enc, k, 0, size, 64 * 1024)  # type: ignore[arg-type]
+        decrypt_stream(enc, dec, lambda _e: k)
+        assert dec.tell() == size
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < 2 * 1024 * 1024  # 16 MiB processed with < 2 MiB of Python heap
+
+
+def test_cli_failed_decrypt_leaves_no_output(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    snd, rcp = tmp_path / "sender", tmp_path / "recipient"
+    main.main(["init", str(snd), str(rcp)])
+    f = tmp_path / "a.txt"
+    f.write_bytes(os.urandom(5000))
+    main.main(["encrypt", str(f), str(snd)])
+    enc = tmp_path / "a.txt.afkm"
+    assert not (tmp_path / "a.txt.afkm.tmp").exists()
+    from container import pack, unpack
+
+    epoch, segs = unpack(enc.read_bytes())
+    nc, ct = segs[0]
+    segs[0] = (nc, bytes([ct[0] ^ 1]) + ct[1:])  # valid Merkle, invalid GCM tag
+    enc.write_bytes(pack(epoch, segs))
+    with pytest.raises(SystemExit, match="Authentication failed"):
+        main.main(["decrypt", str(enc), str(rcp)])
+    assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == ["a.txt", "a.txt.afkm"]
+
+
+def test_cli_encrypt_missing_source_keeps_epoch(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    snd, rcp = tmp_path / "sender", tmp_path / "recipient"
+    main.main(["init", str(snd), str(rcp)])
+    before = (snd / "state.json").read_bytes()
+    with pytest.raises(FileNotFoundError):
+        main.main(["encrypt", str(tmp_path / "nope.txt"), str(snd)])
+    assert (snd / "state.json").read_bytes() == before

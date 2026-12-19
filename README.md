@@ -60,7 +60,9 @@ Chaque commande accepte un dossier en dernier argument :
 (côté émetteur). Après `init`, ces deux dossiers sont destinés à des machines
 différentes : l'émetteur ne peut pas déchiffrer les anciens fichiers. Chaque `encrypt` chiffre sous la clé de l'époque n, écrit
 n dans le conteneur, puis avance l'état à n+1 et écrase l'ancienne clé.
-`decrypt` relit n et dérive la clé par `key_at(root0, n)`. Un fichier
+`decrypt` relit n et dérive la clé par `key_at(root0, n)`. La racine Merkle est
+vérifiée en une première passe (sans clé), puis le déchiffrement se fait segment
+par segment vers un fichier temporaire, renommé seulement en cas de succès. Un fichier
 chiffré à l'époque n ne s'ouvre donc pas avec la clé d'une autre époque.
 
 Sortie de la démo :
@@ -103,19 +105,25 @@ couverture 99 %.
 ## Benchmark
 
 Fichier de 100 Mo (`fsutil file createnew data\bigfile.bin 104857600`),
-3 exécutions de la CLI (Python 3.12, Windows 11) :
+2 exécutions de la CLI (Python 3.12, Windows 11) :
 
-| Commande | Durée | Débit |
+| Commande | Durée | Pic mémoire |
 |---|---|---|
-| `encrypt` | 0,63 – 0,70 s | ~150 Mo/s |
-| `decrypt` | 0,58 – 0,60 s | ~170 Mo/s |
+| `encrypt` | 1,0 s | 151 Mo |
+| `decrypt` | 0,7 – 0,8 s | 150 Mo |
 
-Chaque durée inclut le démarrage de Python (~0,1 s), la lecture du fichier
-et l'écriture de la sortie. Le conteneur `.afkm` pèse 3 438 octets de plus
-que l'original (46 octets d'en-tête + 32 octets par segment de 1 Mo).
-Le fichier déchiffré est identique à l'original (même hash SHA-256).
+- Le traitement est **en flux** : un segment de 1 Mo à la fois. Le pic mémoire
+  ne dépend pas de la taille du fichier (même valeur, 151 Mo, pour un fichier de
+  quelques octets) ; il vient surtout de scrypt (128 Mo) qui protège les clés.
+  Avant le passage en flux, `encrypt` et `decrypt` montaient à ~424 Mo pour 100 Mo.
+- Les durées incluent le démarrage de Python et le déverrouillage des clés par
+  scrypt (~0,3 s ; `encrypt` le fait deux fois : lecture puis réécriture de l'état).
+- Le conteneur `.afkm` pèse 3 438 octets de plus que l'original (46 octets
+  d'en-tête + 32 octets par segment de 1 Mo). Le fichier déchiffré est identique
+  à l'original (`cmp`).
 
 ```powershell
+$env:AFKM_SENDER_PASSWORD="..."; $env:AFKM_RECIPIENT_PASSWORD="..."
 python afkm\main.py init keys\s keys\r
 Measure-Command { python afkm\main.py encrypt data\bigfile.bin keys\s }
 Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
@@ -143,7 +151,7 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
 ## Pistes pour la v2
 
 ML-KEM-1024, BLAKE3, signatures Ed25519, compression, multi-threading,
-streaming sans charger le fichier en mémoire.
+ratchet côté destinataire (voir `THREAT_MODEL.md`).
 
 ## Licence
 

@@ -11,6 +11,12 @@ Première version : prototype de recherche, non audité.
   Mots de passe saisis à l'invite ou via `AFKM_SENDER_PASSWORD` /
   `AFKM_RECIPIENT_PASSWORD`.
 - `THREAT_MODEL.md` (brouillon).
+- Chiffrement et déchiffrement **en flux** (`write_stream`, `decrypt_stream`) :
+  mémoire indépendante de la taille du fichier (100 Mo : ~424 Mo -> ~151 Mo, dont
+  128 Mo de scrypt). Même format `.afkm` qu'avant.
+- Sorties écrites dans un fichier temporaire puis renommées : un échec
+  d'authentification ne laisse aucun fichier partiel.
+- Longueur de segment bornée (64 Mo) à la lecture d'un conteneur non fiable.
 
 ### Modifié
 - **Rupture** : les fichiers de clés en clair de la 0.1.0 ne sont plus lus ;

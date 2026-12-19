@@ -2,7 +2,7 @@
 import hashlib
 
 
-def _leaf(data: bytes) -> bytes:
+def leaf_hash(data: bytes) -> bytes:
     return hashlib.sha256(b"\x00" + data).digest()
 
 
@@ -10,12 +10,16 @@ def _node(left: bytes, right: bytes) -> bytes:
     return hashlib.sha256(b"\x01" + left + right).digest()
 
 
-def merkle_root(leaves: list[bytes]) -> bytes:
-    if not leaves:
+def root_from_leaf_hashes(level: list[bytes]) -> bytes:
+    """Root from already-hashed leaves (lets callers stream: keep 32 bytes per leaf)."""
+    if not level:
         return hashlib.sha256(b"").digest()
-    level = [_leaf(x) for x in leaves]
     while len(level) > 1:
         if len(level) % 2:
-            level.append(level[-1])
+            level = [*level, level[-1]]
         level = [_node(level[i], level[i + 1]) for i in range(0, len(level), 2)]
     return level[0]
+
+
+def merkle_root(leaves: list[bytes]) -> bytes:
+    return root_from_leaf_hashes([leaf_hash(x) for x in leaves])

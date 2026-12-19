@@ -8,6 +8,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 KEY_LEN = 32
 NONCE_LEN = 12
+SEGMENT_SIZE = 1 << 20
 
 
 def generate_root_key() -> bytes:
@@ -41,11 +42,11 @@ def decrypt_segment(root: bytes, index: int, total: int, nonce: bytes, ciphertex
     return AESGCM(segment_key(root, index)).decrypt(nonce, ciphertext, _aad(index, total))
 
 
-def split_segments(data: bytes, size: int = 1 << 20) -> list[bytes]:
+def split_segments(data: bytes, size: int = SEGMENT_SIZE) -> list[bytes]:
     return [data[i:i + size] for i in range(0, len(data), size)] or [b""]
 
 
-def encrypt_data(root: bytes, data: bytes, size: int = 1 << 20) -> list[tuple[bytes, bytes]]:
+def encrypt_data(root: bytes, data: bytes, size: int = SEGMENT_SIZE) -> list[tuple[bytes, bytes]]:
     segs = split_segments(data, size)
     return [encrypt_segment(root, i, len(segs), s) for i, s in enumerate(segs)]
 

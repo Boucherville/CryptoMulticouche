@@ -39,7 +39,8 @@
 À faire, par ordre de priorité :
 
 1. ~~Protéger les fichiers de clés par mot de passe~~ (fait : scrypt + AES-GCM).
-2. Traiter les gros fichiers en flux, sans tout charger en mémoire.
+2. ~~Traiter les gros fichiers en flux~~ (fait : un segment à la fois, deux passes
+   à la lecture ; la source est lue sur disque, pas depuis un tube).
 3. ~~Écriture atomique de l'état du ratchet~~ (fait : état écrit avant le fichier
    chiffré, remplacement atomique ; un crash peut sauter une époque, jamais la réutiliser).
 4. Décider du ratchet côté destinataire (confidentialité persistante réelle) ou

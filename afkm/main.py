@@ -13,7 +13,7 @@ import os
 import sys
 from pathlib import Path
 
-from container import pack, unpack
+from container import decrypt_stream, pack, unpack, write_stream
 from crypto import decrypt_data, encrypt_data, generate_root_key
 from cryptography.exceptions import InvalidTag
 from keystore import seal, unseal, write_atomic
@@ -95,16 +95,28 @@ def cli_init(sender_dir: Path, recipient_dir: Path, sender_pw: str, recipient_pw
     print(f"Recipient key: {recipient_dir / 'root.key'}")
 
 
+def _tmp(path: Path) -> Path:
+    return path.with_name(path.name + ".tmp")
+
+
 def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
     s = json.loads(unseal((sender_dir / "state.json").read_bytes(), password))
     state = RatchetState(s["epoch"], bytes.fromhex(s["key"]))
-    epoch = state.epoch
+    epoch, key = state.epoch, state.key
     out = src.with_name(src.name + ".afkm")
-    blob = encrypt_file(src.read_bytes(), state)
+    size = src.stat().st_size
+    state.advance()
     # Persist the advanced state first: a crash can skip an epoch (harmless)
     # but can never reuse one.
-    _save_state(sender_dir, state, password)
-    write_atomic(out, blob)
+    with src.open("rb") as fin:
+        _save_state(sender_dir, state, password)
+        tmp = _tmp(out)
+        try:
+            with tmp.open("wb") as fout:
+                write_stream(fin, fout, key, epoch, size)
+            os.replace(tmp, out)
+        finally:
+            tmp.unlink(missing_ok=True)
     print(f"{out} (epoch {epoch}; ratchet now at {state.epoch})")
     return out
 
@@ -112,7 +124,15 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
 def cli_decrypt(src: Path, recipient_dir: Path, password: str) -> Path:
     root = unseal((recipient_dir / "root.key").read_bytes(), password)
     out = src.with_suffix(".dec") if src.suffix == ".afkm" else src.with_name(src.name + ".dec")
-    out.write_bytes(decrypt_blob(src.read_bytes(), root))
+    tmp = _tmp(out)
+    try:
+        with src.open("rb") as fin, tmp.open("wb") as fout:
+            decrypt_stream(fin, fout, lambda epoch: key_at(root, epoch))
+        os.replace(tmp, out)
+    except InvalidTag as e:
+        raise ValueError("Authentication failed: wrong key or tampered file") from e
+    finally:
+        tmp.unlink(missing_ok=True)
     print(out)
     return out
 
