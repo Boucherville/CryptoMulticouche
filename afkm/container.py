@@ -1,66 +1,79 @@
-"""Binary AFKM container: header (magic, epoch, count, Merkle root) + segments."""
+"""Binary AFKM container: header + segments + Ed25519 signature.
+
+    header   : magic "AFKM2\\0", epoch (u32), segment count (u32), Merkle root (32)
+    segments : nonce (12) | length (u32) | ciphertext+tag
+    trailer  : Ed25519 signature (64) over DOMAIN | header
+
+The signature covers the epoch, the count and the Merkle root, hence every
+ciphertext byte. It is checked before anything else is parsed or derived.
+"""
+import io
+import os
 import struct
 from collections.abc import Callable, Iterator
 from typing import BinaryIO
 
 from crypto import SEGMENT_SIZE, decrypt_segment, encrypt_segment
-from merkle import leaf_hash, merkle_root, root_from_leaf_hashes
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from merkle import leaf_hash, root_from_leaf_hashes
 
-MAGIC = b"AFKM1\x00"
+MAGIC = b"AFKM2\x00"
+_LEGACY_MAGIC = b"AFKM1\x00"  # unsigned format, refused: accepting it would be a downgrade
 _HEADER = struct.Struct(">6sII32s")
+SIG_LEN = 64
+DOMAIN = b"AFKM-signature-v1\x00"
 NONCE_LEN = 12
 MAX_SEGMENT = 1 << 26  # refuse absurd lengths from an untrusted file (64 MiB)
 
 
-def _commit(segments: list[tuple[bytes, bytes]]) -> bytes:
-    return merkle_root([nc + ct for nc, ct in segments])
+def _finish(dst: BinaryIO, epoch: int, total: int, leaves: list[bytes], signer: Ed25519PrivateKey) -> bytes:
+    """Patch the real header in, then append the signature. Returns the Merkle root."""
+    mroot = root_from_leaf_hashes(leaves)
+    header = _HEADER.pack(MAGIC, epoch, total, mroot)
+    dst.seek(0)
+    dst.write(header)
+    dst.seek(0, os.SEEK_END)
+    dst.write(signer.sign(DOMAIN + header))
+    return mroot
 
 
-def pack(epoch: int, segments: list[tuple[bytes, bytes]]) -> bytes:
-    parts = [_HEADER.pack(MAGIC, epoch, len(segments), _commit(segments))]
-    for nonce, ct in segments:
-        parts.append(nonce + struct.pack(">I", len(ct)) + ct)
-    return b"".join(parts)
+def _write_segment(dst: BinaryIO, nonce: bytes, ct: bytes) -> bytes:
+    dst.write(nonce + struct.pack(">I", len(ct)) + ct)
+    return leaf_hash(nonce + ct)
 
 
-def unpack(blob: bytes) -> tuple[int, list[tuple[bytes, bytes]]]:
-    """Parse and check the Merkle root (no key needed). Raises ValueError."""
-    if len(blob) < _HEADER.size:
-        raise ValueError("Truncated AFKM container")
-    magic, epoch, count, mroot = _HEADER.unpack_from(blob)
-    if magic != MAGIC:
-        raise ValueError("Not an AFKM container")
-    pos = _HEADER.size
-    segments: list[tuple[bytes, bytes]] = []
-    for _ in range(count):
-        if pos + NONCE_LEN + 4 > len(blob):
-            raise ValueError("Truncated AFKM container")
-        nonce = blob[pos:pos + NONCE_LEN]
-        (length,) = struct.unpack_from(">I", blob, pos + NONCE_LEN)
-        pos += NONCE_LEN + 4
-        if pos + length > len(blob):
-            raise ValueError("Truncated AFKM container")
-        segments.append((nonce, blob[pos:pos + length]))
-        pos += length
-    if pos != len(blob):
-        raise ValueError("Trailing data in AFKM container")
-    if _commit(segments) != mroot:
-        raise ValueError("Merkle verification failed")
-    return epoch, segments
+def pack(epoch: int, segments: list[tuple[bytes, bytes]], signer: Ed25519PrivateKey) -> bytes:
+    out = io.BytesIO()
+    out.write(bytes(_HEADER.size))
+    leaves = [_write_segment(out, nonce, ct) for nonce, ct in segments]
+    _finish(out, epoch, len(segments), leaves, signer)
+    return out.getvalue()
+
+
+def unpack(blob: bytes, public_key: Ed25519PublicKey) -> tuple[int, list[tuple[bytes, bytes]]]:
+    """Verify signature and Merkle root (no encryption key needed). Raises ValueError."""
+    src = io.BytesIO(blob)
+    epoch, count = verify_stream(src, public_key)
+    src.seek(_HEADER.size)
+    return epoch, list(_iter_segments(src, count))
 
 
 # --- Streaming API: memory use is O(one segment), whatever the file size ---
 
 
 def write_stream(src: BinaryIO, dst: BinaryIO, key: bytes, epoch: int, size: int,
-                 segment_size: int = SEGMENT_SIZE) -> bytes:
-    """Encrypt `size` bytes read from `src` into `dst` (seekable). Returns the Merkle root.
+                 signer: Ed25519PrivateKey, segment_size: int = SEGMENT_SIZE) -> bytes:
+    """Encrypt `size` bytes read from `src` into `dst` (seekable) and sign. Returns the Merkle root.
 
     The segment count is part of the authenticated data, so it is derived from
     `size` up front; the Merkle root is only known at the end and patched into the header.
     """
     total = max(1, -(-size // segment_size))
-    dst.write(_HEADER.pack(MAGIC, epoch, total, bytes(32)))
+    dst.write(bytes(_HEADER.size))
     leaves: list[bytes] = []
     for i in range(total):
         want = min(segment_size, size - i * segment_size)
@@ -68,24 +81,10 @@ def write_stream(src: BinaryIO, dst: BinaryIO, key: bytes, epoch: int, size: int
         if len(chunk) != want:
             raise ValueError("Source file changed while reading")
         nonce, ct = encrypt_segment(key, i, total, chunk)
-        dst.write(nonce + struct.pack(">I", len(ct)) + ct)
-        leaves.append(leaf_hash(nonce + ct))
+        leaves.append(_write_segment(dst, nonce, ct))
     if src.read(1):
         raise ValueError("Source file changed while reading")
-    mroot = root_from_leaf_hashes(leaves)
-    dst.seek(0)
-    dst.write(_HEADER.pack(MAGIC, epoch, total, mroot))
-    return mroot
-
-
-def _read_header(src: BinaryIO) -> tuple[int, int, bytes]:
-    head = src.read(_HEADER.size)
-    if len(head) < _HEADER.size:
-        raise ValueError("Truncated AFKM container")
-    magic, epoch, count, mroot = _HEADER.unpack(head)
-    if magic != MAGIC:
-        raise ValueError("Not an AFKM container")
-    return epoch, count, mroot
+    return _finish(dst, epoch, total, leaves, signer)
 
 
 def _iter_segments(src: BinaryIO, count: int) -> Iterator[tuple[bytes, bytes]]:
@@ -102,25 +101,45 @@ def _iter_segments(src: BinaryIO, count: int) -> Iterator[tuple[bytes, bytes]]:
         yield head[:NONCE_LEN], ct
 
 
-def verify_stream(src: BinaryIO) -> tuple[int, int]:
-    """Pass 1 (no key needed): check structure and Merkle root. Returns (epoch, count)."""
+def verify_stream(src: BinaryIO, public_key: Ed25519PublicKey) -> tuple[int, int]:
+    """Pass 1 (no encryption key): signature first, then structure and Merkle root.
+
+    Returns (epoch, count). Everything read from the header is authentic once the
+    signature has been checked, which happens before any segment is read.
+    """
+    size = src.seek(0, os.SEEK_END)
     src.seek(0)
-    epoch, count, mroot = _read_header(src)
+    header = src.read(_HEADER.size)
+    if len(header) < _HEADER.size or size < _HEADER.size + SIG_LEN:
+        raise ValueError("Truncated AFKM container")
+    magic, epoch, count, mroot = _HEADER.unpack(header)
+    if magic == _LEGACY_MAGIC:
+        raise ValueError("Unsigned AFKM1 container refused (no origin authentication): re-encrypt it")
+    if magic != MAGIC:
+        raise ValueError("Not an AFKM container")
+    src.seek(size - SIG_LEN)
+    signature = src.read(SIG_LEN)
+    try:
+        public_key.verify(signature, DOMAIN + header)
+    except InvalidSignature as e:
+        raise ValueError("Signature verification failed: not signed by the expected sender, or modified") from e
+    src.seek(_HEADER.size)
     leaves = [leaf_hash(nc + ct) for nc, ct in _iter_segments(src, count)]
-    if src.read(1):
+    if src.tell() != size - SIG_LEN:
         raise ValueError("Trailing data in AFKM container")
     if root_from_leaf_hashes(leaves) != mroot:
         raise ValueError("Merkle verification failed")
     return epoch, count
 
 
-def decrypt_stream(src: BinaryIO, dst: BinaryIO, key_for_epoch: Callable[[int], bytes]) -> None:
-    """Verify the Merkle root first, then decrypt segment by segment.
+def decrypt_stream(src: BinaryIO, dst: BinaryIO, public_key: Ed25519PublicKey,
+                   key_for_epoch: Callable[[int], bytes]) -> None:
+    """Verify signature and Merkle root first, then decrypt segment by segment.
 
     Raises InvalidTag if a segment fails authentication; `dst` may then hold
     partial output, so callers should write to a temporary file.
     """
-    epoch, count = verify_stream(src)
+    epoch, count = verify_stream(src, public_key)
     key = key_for_epoch(epoch)
     src.seek(_HEADER.size)
     dst.writelines(decrypt_segment(key, i, count, nonce, ct) for i, (nonce, ct) in enumerate(_iter_segments(src, count)))

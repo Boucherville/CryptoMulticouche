@@ -10,8 +10,12 @@ from crypto import (
     generate_root_key,
 )
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from merkle import merkle_root
 from ratchet import ratchet
+
+SIGNER = Ed25519PrivateKey.generate()
+PUB = SIGNER.public_key()
 
 
 def test_roundtrip() -> None:
@@ -96,6 +100,7 @@ def test_main_end_to_end(capsys: pytest.CaptureFixture[str]) -> None:
     assert "Encryption completed." in out
     assert "Wrong-epoch key rejected" in out
     assert "Replay rejected" in out
+    assert "Forged signature rejected" in out
 
 
 def test_container_roundtrip_and_tamper() -> None:
@@ -103,20 +108,23 @@ def test_container_roundtrip_and_tamper() -> None:
 
     r = generate_root_key()
     segs = encrypt_data(r, os.urandom(3000), 1000)
-    blob = pack(7, segs)
-    assert unpack(blob) == (7, segs)
-    with pytest.raises(ValueError):
-        unpack(blob[:-1])
-    with pytest.raises(ValueError):
-        unpack(blob + b"x")
-    with pytest.raises(ValueError):
-        unpack(b"junk" * 20)
-    with pytest.raises(ValueError):
-        unpack(b"short")
-    bad = bytearray(blob)
-    bad[-1] ^= 1
+    blob = pack(7, segs, SIGNER)
+    assert unpack(blob, PUB) == (7, segs)
+    for bad in (blob[:-1], blob + b"x", b"junk" * 40, b"short"):
+        with pytest.raises(ValueError):
+            unpack(bad, PUB)
+    sig_flip = bytearray(blob)
+    sig_flip[-1] ^= 1
+    with pytest.raises(ValueError, match="Signature"):
+        unpack(bytes(sig_flip), PUB)
+    seg_flip = bytearray(blob)
+    seg_flip[70] ^= 1  # inside the first segment: the signature still matches, the Merkle root does not
     with pytest.raises(ValueError, match="Merkle"):
-        unpack(bytes(bad))
+        unpack(bytes(seg_flip), PUB)
+    with pytest.raises(ValueError, match="Signature"):  # signed by someone else
+        unpack(blob, Ed25519PrivateKey.generate().public_key())
+    with pytest.raises(ValueError, match="Unsigned AFKM1"):  # downgrade to the old unsigned format
+        unpack(b"AFKM1\x00" + blob[6:], PUB)
 
 
 def test_ratchet_state_and_key_at() -> None:
@@ -185,8 +193,6 @@ def test_write_atomic(tmp_path: Path) -> None:
 
 def test_cli_files_use_successive_epochs(tmp_path: Path, fast_scrypt: None) -> None:
     import main
-    from container import unpack
-
     snd, rcp = tmp_path / "sender", tmp_path / "recipient"
     main.main(["init", str(snd), str(rcp)])
     assert [p.name for p in snd.iterdir()] == ["state.json"]
@@ -203,7 +209,7 @@ def test_cli_files_use_successive_epochs(tmp_path: Path, fast_scrypt: None) -> N
         main.main(["encrypt", str(f), str(snd)])
     for i, f in enumerate(files):
         enc = f.with_name(f.name + ".afkm")
-        assert unpack(enc.read_bytes())[0] == i
+        assert int.from_bytes(enc.read_bytes()[6:10], "big") == i
         main.main(["decrypt", str(enc), str(rcp)])
         assert enc.with_suffix(".dec").read_bytes() == f.read_bytes()
 
@@ -261,7 +267,7 @@ def _stream_encrypt(key: bytes, data: bytes, epoch: int = 0, seg: int = 1000) ->
     from container import write_stream
 
     out = io.BytesIO()
-    write_stream(io.BytesIO(data), out, key, epoch, len(data), seg)
+    write_stream(io.BytesIO(data), out, key, epoch, len(data), SIGNER, seg)
     return out.getvalue()
 
 
@@ -271,7 +277,7 @@ def _stream_decrypt(blob: bytes, key: bytes) -> bytes:
     from container import decrypt_stream
 
     out = io.BytesIO()
-    decrypt_stream(io.BytesIO(blob), out, lambda _e: key)
+    decrypt_stream(io.BytesIO(blob), out, PUB, lambda _e: key)
     return out.getvalue()
 
 
@@ -282,7 +288,7 @@ def test_stream_roundtrip_and_matches_in_memory_format(size: int) -> None:
     k, data = generate_root_key(), os.urandom(size)
     blob = _stream_encrypt(k, data, epoch=3)
     assert _stream_decrypt(blob, k) == data
-    epoch, segs = unpack(blob)  # same on-disk format as pack()/unpack()
+    epoch, segs = unpack(blob, PUB)  # same on-disk format as pack()/unpack()
     assert epoch == 3 and decrypt_data(k, segs) == data
 
 
@@ -293,24 +299,28 @@ def test_stream_rejects_corruption() -> None:
 
     k = generate_root_key()
     blob = _stream_encrypt(k, os.urandom(3000))
-    for bad in (blob[:-1], blob + b"x", b"junk" * 20, b"short"):
+    for bad in (blob[:-1], blob + b"x", b"junk" * 40, b"short"):
         with pytest.raises(ValueError):
-            verify_stream(io.BytesIO(bad))
+            verify_stream(io.BytesIO(bad), PUB)
     flipped = bytearray(blob)
-    flipped[-1] ^= 1
+    flipped[-70] ^= 1  # last ciphertext byte: signature fine, Merkle root not
     with pytest.raises(ValueError, match="Merkle"):
-        verify_stream(io.BytesIO(bytes(flipped)))
-    # A consistent Merkle root does not bypass GCM authentication.
-    epoch, segs = unpack(blob)
+        verify_stream(io.BytesIO(bytes(flipped)), PUB)
+    epoch_forged = bytearray(blob)
+    epoch_forged[9] ^= 1  # the epoch is signed
+    with pytest.raises(ValueError, match="Signature"):
+        verify_stream(io.BytesIO(bytes(epoch_forged)), PUB)
+    # A valid signature and Merkle root do not bypass GCM authentication.
+    epoch, segs = unpack(blob, PUB)
     nc, ct = segs[0]
     segs[0] = (nc, bytes([ct[0] ^ 1]) + ct[1:])
     with pytest.raises(InvalidTag):
-        _stream_decrypt(pack(epoch, segs), k)
-    # Oversized length field is refused before any allocation.
+        _stream_decrypt(pack(epoch, segs, SIGNER), k)
+    # Oversized length field is refused before any allocation (even if re-signed).
     huge = bytearray(blob)
     huge[46 + 12:46 + 16] = (2**31).to_bytes(4, "big")
     with pytest.raises(ValueError, match="too large"):
-        verify_stream(io.BytesIO(bytes(huge)))
+        verify_stream(io.BytesIO(bytes(huge)), PUB)
 
 
 def test_stream_detects_source_changing() -> None:
@@ -320,9 +330,9 @@ def test_stream_detects_source_changing() -> None:
 
     k = generate_root_key()
     with pytest.raises(ValueError, match="changed"):
-        write_stream(io.BytesIO(b"a" * 10), io.BytesIO(), k, 0, 20, 8)  # shorter than announced
+        write_stream(io.BytesIO(b"a" * 10), io.BytesIO(), k, 0, 20, SIGNER, 8)  # shorter than announced
     with pytest.raises(ValueError, match="changed"):
-        write_stream(io.BytesIO(b"a" * 30), io.BytesIO(), k, 0, 20, 8)  # longer than announced
+        write_stream(io.BytesIO(b"a" * 30), io.BytesIO(), k, 0, 20, SIGNER, 8)  # longer than announced
 
 
 def test_stream_memory_is_bounded(tmp_path: Path) -> None:
@@ -343,8 +353,8 @@ def test_stream_memory_is_bounded(tmp_path: Path) -> None:
     k, size = generate_root_key(), 16 * 1024 * 1024
     tracemalloc.start()
     with (tmp_path / "enc").open("w+b") as enc, (tmp_path / "dec").open("w+b") as dec:
-        write_stream(Zeros(size), enc, k, 0, size, 64 * 1024)  # type: ignore[arg-type]
-        decrypt_stream(enc, dec, lambda _e: k)
+        write_stream(Zeros(size), enc, k, 0, size, SIGNER, 64 * 1024)  # type: ignore[arg-type]
+        decrypt_stream(enc, dec, PUB, lambda _e: k)
         assert dec.tell() == size
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
@@ -363,10 +373,12 @@ def test_cli_failed_decrypt_leaves_no_output(tmp_path: Path, fast_scrypt: None) 
     assert not (tmp_path / "a.txt.afkm.tmp").exists()
     from container import pack, unpack
 
-    epoch, segs = unpack(enc.read_bytes())
+    _, signer = main._load_sender(snd, "sender-pw")
+    _, pub = main._load_recipient(rcp, "recipient-pw")
+    epoch, segs = unpack(enc.read_bytes(), pub)
     nc, ct = segs[0]
-    segs[0] = (nc, bytes([ct[0] ^ 1]) + ct[1:])  # valid Merkle, invalid GCM tag
-    enc.write_bytes(pack(epoch, segs))
+    segs[0] = (nc, bytes([ct[0] ^ 1]) + ct[1:])  # valid signature and Merkle root, invalid GCM tag
+    enc.write_bytes(pack(epoch, segs, signer))
     with pytest.raises(SystemExit, match="Authentication failed"):
         main.main(["decrypt", str(enc), str(rcp)])
     assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == ["a.txt", "a.txt.afkm"]
@@ -512,9 +524,9 @@ def test_cli_forged_epoch_does_not_burn_keys(tmp_path: Path, fast_scrypt: None) 
     good = encs[0].read_bytes()
     for fake_epoch in (5, 10**9):
         forged = bytearray(good)
-        forged[6:10] = fake_epoch.to_bytes(4, "big")  # epoch is not covered by the Merkle root
+        forged[6:10] = fake_epoch.to_bytes(4, "big")  # the epoch is covered by the signature
         encs[0].write_bytes(bytes(forged))
-        with pytest.raises(SystemExit, match="Authentication failed|too far ahead"):
+        with pytest.raises(SystemExit, match="Signature verification failed"):
             main.main(["decrypt", str(encs[0]), str(rcp)])
         assert (rcp / "recipient.json").read_bytes() == state_before
     encs[0].write_bytes(good)  # the genuine file still works afterwards
@@ -564,3 +576,87 @@ def test_cli_state_save_failure_keeps_key_and_cleans_up(
     assert not list(tmp_path.glob("*.dec*"))  # no plaintext left behind
     main.main(["decrypt", str(encs[0]), str(rcp)])  # retry works: the key was not destroyed
     assert encs[0].with_suffix(".dec").read_bytes() == plains[0]
+
+
+def test_cli_refuses_files_not_signed_by_the_sender(tmp_path: Path, fast_scrypt: None) -> None:
+    """The recipient holds ratchet keys but not the signing key: it cannot forge files."""
+    import io
+
+    import main
+    from container import write_stream
+    from ratchet import RecipientState
+
+    _, rcp, _encs, _ = _cli_setup(tmp_path, 1)
+    state_before = (rcp / "recipient.json").read_bytes()
+    recipient_state, _ = main._load_recipient(rcp, "recipient-pw")
+    key0 = recipient_state.candidate(0)  # the recipient does know the epoch-0 key...
+    assert isinstance(recipient_state, RecipientState)
+    out = io.BytesIO()
+    write_stream(io.BytesIO(b"forged by the recipient"), out, key0, 0, 23, Ed25519PrivateKey.generate())
+    forged = tmp_path / "forged.afkm"
+    forged.write_bytes(out.getvalue())  # ...and can build a well-formed file, but not sign it
+    with pytest.raises(SystemExit, match="Signature verification failed"):
+        main.main(["decrypt", str(forged), str(rcp)])
+    assert (rcp / "recipient.json").read_bytes() == state_before
+    assert not (tmp_path / "forged.dec").exists()
+
+
+def test_cli_verify_checks_origin_without_touching_state(
+    tmp_path: Path, fast_scrypt: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import main
+
+    _, rcp, encs, plains = _cli_setup(tmp_path, 1)
+    before = (rcp / "recipient.json").read_bytes()
+    capsys.readouterr()
+    main.main(["verify", str(encs[0]), str(rcp)])
+    assert "signature and Merkle root OK (epoch 0, 1 segment(s))" in capsys.readouterr().out
+    assert (rcp / "recipient.json").read_bytes() == before  # nothing consumed
+    good = encs[0].read_bytes()
+    tampered = bytearray(good)
+    tampered[70] ^= 1
+    encs[0].write_bytes(bytes(tampered))
+    with pytest.raises(SystemExit, match="Merkle"):
+        main.main(["verify", str(encs[0]), str(rcp)])
+    encs[0].write_bytes(good)
+    main.main(["decrypt", str(encs[0]), str(rcp)])  # still decryptable afterwards
+    assert encs[0].with_suffix(".dec").read_bytes() == plains[0]
+
+
+def test_cli_refuses_unsigned_v1_and_old_key_files(tmp_path: Path, fast_scrypt: None) -> None:
+    import json
+
+    import main
+    from keystore import seal
+
+    _, rcp, encs, _ = _cli_setup(tmp_path, 1)
+    legacy = tmp_path / "old.afkm"
+    legacy.write_bytes(b"AFKM1\x00" + encs[0].read_bytes()[6:])
+    with pytest.raises(SystemExit, match="Unsigned AFKM1"):
+        main.main(["decrypt", str(legacy), str(rcp)])
+    # key files written by 0.2.0 have no signing key / sender public key
+    old_snd, old_rcp = tmp_path / "old_s", tmp_path / "old_r"
+    old_snd.mkdir()
+    old_rcp.mkdir()
+    (old_snd / "state.json").write_bytes(seal(json.dumps({"epoch": 0, "key": "00" * 32}).encode(), "sender-pw"))
+    d = {"next": 0, "key": "00" * 32, "skipped": {}}
+    (old_rcp / "recipient.json").write_bytes(seal(json.dumps(d).encode(), "recipient-pw"))
+    f = tmp_path / "x.txt"
+    f.write_bytes(b"x")
+    with pytest.raises(SystemExit, match="older version"):
+        main.main(["encrypt", str(f), str(old_snd)])
+    with pytest.raises(SystemExit, match="older version"):
+        main.main(["decrypt", str(encs[0]), str(old_rcp)])
+
+
+def test_init_prints_the_sender_key_fingerprint(
+    tmp_path: Path, fast_scrypt: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import hashlib
+
+    import main
+
+    main.main(["init", str(tmp_path / "s"), str(tmp_path / "r")])
+    _, pub = main._load_recipient(tmp_path / "r", "recipient-pw")
+    raw = pub.public_bytes_raw()
+    assert f"fingerprint: {hashlib.sha256(raw).hexdigest()[:32]}" in capsys.readouterr().out

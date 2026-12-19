@@ -1,21 +1,34 @@
 """AFKM-256 CLI.
 
     main.py [FILE]                 demo: two files, two epochs, in memory
-    main.py init [SENDER_DIR] [RECIPIENT_DIR]   state.json -> sender, recipient.json -> recipient
+    main.py init [SENDER_DIR] [RECIPIENT_DIR]   state.json (+ Ed25519 signing key) -> sender,
+                                                recipient.json (+ sender public key) -> recipient
                                                 (both password-protected; prompt, or
                                                 AFKM_SENDER_PASSWORD / AFKM_RECIPIENT_PASSWORD)
-    main.py encrypt FILE [SENDER_DIR]           write FILE.afkm, advance the ratchet
-    main.py decrypt FILE.afkm [RECIPIENT_DIR]
+    main.py encrypt FILE [SENDER_DIR]           write signed FILE.afkm, advance the ratchet
+    main.py decrypt FILE.afkm [RECIPIENT_DIR]   verify signature, decrypt once, destroy the key
+    main.py verify FILE.afkm [RECIPIENT_DIR]    check signature and Merkle root only (no state change)
 """
 import getpass
+import hashlib
 import json
 import os
 import sys
 from pathlib import Path
 
-from container import decrypt_stream, pack, unpack, write_stream
+from container import decrypt_stream, pack, unpack, verify_stream, write_stream
 from crypto import decrypt_data, encrypt_data, generate_root_key
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
 from keystore import seal, unseal, write_atomic
 from ratchet import RatchetState, RecipientState, key_at
 
@@ -24,9 +37,20 @@ SENDER_DIR = ROOT / "keys" / "sender"
 RECIPIENT_DIR = ROOT / "keys" / "recipient"
 
 
-def encrypt_file(data: bytes, state: RatchetState) -> bytes:
-    """Encrypt under the current epoch key, then advance (old key is dropped)."""
-    blob = pack(state.epoch, encrypt_data(state.key, data))
+OLD_KEYS = "Key files from an older version: recreate them with 'init'"
+
+
+def _private_raw(sk: Ed25519PrivateKey) -> bytes:
+    return sk.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+
+
+def _public_raw(pk: Ed25519PublicKey) -> bytes:
+    return pk.public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+
+def encrypt_file(data: bytes, state: RatchetState, signer: Ed25519PrivateKey) -> bytes:
+    """Encrypt and sign under the current epoch key, then advance (old key is dropped)."""
+    blob = pack(state.epoch, encrypt_data(state.key, data), signer)
     state.advance()
     return blob
 
@@ -37,17 +61,28 @@ def demo(path: str | None) -> None:
     print("Generating root key...")
     root0 = generate_root_key()
     sender, recipient = RatchetState.new(root0), RecipientState.new(root0)
+    signer = Ed25519PrivateKey.generate()
+    pub = signer.public_key()
 
     print("Encrypting segments...")
-    blob0 = encrypt_file(data, sender)
-    blob1 = encrypt_file(data, sender)
+    blob0 = encrypt_file(data, sender, signer)
+    blob1 = encrypt_file(data, sender, signer)
 
     print("Building Merkle tree...")
-    print(f"Epochs: {unpack(blob0)[0]} -> {unpack(blob1)[0]} (sender now at {sender.epoch})")
+    print(f"Epochs: {unpack(blob0, pub)[0]} -> {unpack(blob1, pub)[0]} (sender now at {sender.epoch})")
+
+    # Origin: a file re-built by anyone without the signing key is refused.
+    _, segs0 = unpack(blob0, pub)
+    try:
+        unpack(pack(0, segs0, Ed25519PrivateKey.generate()), pub)
+    except ValueError:
+        print("Forged signature rejected.")
+    else:
+        raise RuntimeError("Forged container accepted")
 
     # Out of order: epoch 1 first (epoch 0's key is kept as a skipped key), then epoch 0.
     for blob in (blob1, blob0):
-        epoch, segments = unpack(blob)
+        epoch, segments = unpack(blob, pub)
         if decrypt_data(recipient.candidate(epoch), segments) != data:
             raise RuntimeError("Round-trip verification failed")
         recipient.consume(epoch)
@@ -62,7 +97,6 @@ def demo(path: str | None) -> None:
         raise RuntimeError("Destroyed key still available")
 
     # Epoch binding: another epoch's key must not open this data.
-    _, segs0 = unpack(blob0)
     try:
         decrypt_data(key_at(root0, 1), segs0)
     except InvalidTag:
@@ -85,26 +119,55 @@ def get_password(role: str, confirm: bool = False) -> str:
     return pw
 
 
-def _save_state(sender_dir: Path, state: RatchetState, password: str) -> None:
-    payload = json.dumps({"epoch": state.epoch, "key": state.key.hex()}).encode()
+def _save_sender(sender_dir: Path, state: RatchetState, signer: Ed25519PrivateKey, password: str) -> None:
+    payload = json.dumps(
+        {"epoch": state.epoch, "key": state.key.hex(), "signing_key": _private_raw(signer).hex()}
+    ).encode()
     write_atomic(sender_dir / "state.json", seal(payload, password))
 
 
-def _save_recipient(recipient_dir: Path, state: RecipientState, password: str) -> None:
-    write_atomic(recipient_dir / "recipient.json", seal(json.dumps(state.to_dict()).encode(), password))
+def _load_sender(sender_dir: Path, password: str) -> tuple[RatchetState, Ed25519PrivateKey]:
+    d = json.loads(unseal((sender_dir / "state.json").read_bytes(), password))
+    try:
+        state = RatchetState(int(d["epoch"]), bytes.fromhex(d["key"]))
+        signer = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(d["signing_key"]))
+    except (KeyError, ValueError, TypeError) as e:
+        raise ValueError(OLD_KEYS) from e
+    return state, signer
+
+
+def _save_recipient(recipient_dir: Path, state: RecipientState, sender_pub: Ed25519PublicKey, password: str) -> None:
+    payload = json.dumps({**state.to_dict(), "sender_pub": _public_raw(sender_pub).hex()}).encode()
+    write_atomic(recipient_dir / "recipient.json", seal(payload, password))
+
+
+def _load_recipient(recipient_dir: Path, password: str) -> tuple[RecipientState, Ed25519PublicKey]:
+    d = json.loads(unseal((recipient_dir / "recipient.json").read_bytes(), password))
+    state = RecipientState.from_dict(d)
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(d["sender_pub"]))
+    except (KeyError, ValueError, TypeError) as e:
+        raise ValueError(OLD_KEYS) from e
+    return state, pub
 
 
 def cli_init(sender_dir: Path, recipient_dir: Path, sender_pw: str, recipient_pw: str) -> None:
-    """Generate root0 (the key of epoch 0): each side then keeps only its own ratchet state."""
+    """Generate root0 (the key of epoch 0) and the sender's Ed25519 key pair.
+
+    Each side keeps only its own state: the sender the ratchet and the signing key,
+    the recipient the ratchet and the sender's PUBLIC key (the trust anchor).
+    """
     if (sender_dir / "state.json").exists() or (recipient_dir / "recipient.json").exists():
         raise FileExistsError("Keys already initialised; refusing to overwrite")
     sender_dir.mkdir(parents=True, exist_ok=True)
     recipient_dir.mkdir(parents=True, exist_ok=True)
     root = generate_root_key()
-    _save_recipient(recipient_dir, RecipientState.new(root), recipient_pw)
-    _save_state(sender_dir, RatchetState.new(root), sender_pw)
+    signer = Ed25519PrivateKey.generate()
+    _save_recipient(recipient_dir, RecipientState.new(root), signer.public_key(), recipient_pw)
+    _save_sender(sender_dir, RatchetState.new(root), signer, sender_pw)
     print(f"Sender state: {sender_dir / 'state.json'}")
     print(f"Recipient state: {recipient_dir / 'recipient.json'}")
+    print(f"Sender public key fingerprint: {hashlib.sha256(_public_raw(signer.public_key())).hexdigest()[:32]}")
 
 
 def _tmp(path: Path) -> Path:
@@ -112,8 +175,7 @@ def _tmp(path: Path) -> Path:
 
 
 def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
-    s = json.loads(unseal((sender_dir / "state.json").read_bytes(), password))
-    state = RatchetState(s["epoch"], bytes.fromhex(s["key"]))
+    state, signer = _load_sender(sender_dir, password)
     epoch, key = state.epoch, state.key
     out = src.with_name(src.name + ".afkm")
     size = src.stat().st_size
@@ -121,11 +183,11 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
     # Persist the advanced state first: a crash can skip an epoch (harmless)
     # but can never reuse one.
     with src.open("rb") as fin:
-        _save_state(sender_dir, state, password)
+        _save_sender(sender_dir, state, signer, password)
         tmp = _tmp(out)
         try:
             with tmp.open("wb") as fout:
-                write_stream(fin, fout, key, epoch, size)
+                write_stream(fin, fout, key, epoch, size, signer)
             os.replace(tmp, out)
         finally:
             tmp.unlink(missing_ok=True)
@@ -133,30 +195,37 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
     return out
 
 
+def cli_verify(src: Path, recipient_dir: Path, password: str) -> None:
+    """Signature and Merkle root only: no key is used and no state changes."""
+    _, pub = _load_recipient(recipient_dir, password)
+    with src.open("rb") as fin:
+        epoch, count = verify_stream(fin, pub)
+    print(f"{src}: signature and Merkle root OK (epoch {epoch}, {count} segment(s))")
+
+
 def cli_decrypt(src: Path, recipient_dir: Path, password: str) -> Path:
     """Decrypt once: the epoch key is destroyed afterwards (forward secrecy, no replay).
 
-    Order matters: authenticate everything into a temp file, then persist the
-    state with the key removed, then publish the plaintext. A crash after the
-    state is saved leaves the plaintext in OUT.tmp rather than losing it.
+    Order matters: verify the signature and authenticate everything into a temp
+    file, then persist the state with the key removed, then publish the plaintext.
+    A crash after the state is saved leaves the plaintext in OUT.tmp rather than
+    losing it.
     """
-    state = RecipientState.from_dict(
-        json.loads(unseal((recipient_dir / "recipient.json").read_bytes(), password))
-    )
+    state, pub = _load_recipient(recipient_dir, password)
     out = src.with_suffix(".dec") if src.suffix == ".afkm" else src.with_name(src.name + ".dec")
     tmp = _tmp(out)
     used: list[int] = []
 
     def key_for(epoch: int) -> bytes:
         used.append(epoch)
-        return state.candidate(epoch)  # read-only: the epoch field is not authenticated yet
+        return state.candidate(epoch)  # read-only; the epoch is signed, but stay defensive
 
     keep_tmp = False
     try:
         with src.open("rb") as fin, tmp.open("wb") as fout:
-            decrypt_stream(fin, fout, key_for)
+            decrypt_stream(fin, fout, pub, key_for)
         state.consume(used[0])
-        _save_recipient(recipient_dir, state, password)
+        _save_recipient(recipient_dir, state, pub, password)
         keep_tmp = True  # the key is gone now: never delete the only copy of the plaintext
         os.replace(tmp, out)
         keep_tmp = False
@@ -180,6 +249,9 @@ def main(argv: list[str] | None = None) -> None:
         elif cmd == "encrypt" and rest:
             sender = Path(rest[1]) if len(rest) > 1 else SENDER_DIR
             cli_encrypt(Path(rest[0]), sender, get_password("sender"))
+        elif cmd == "verify" and rest:
+            recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
+            cli_verify(Path(rest[0]), recipient, get_password("recipient"))
         elif cmd == "decrypt" and rest:
             recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
             cli_decrypt(Path(rest[0]), recipient, get_password("recipient"))

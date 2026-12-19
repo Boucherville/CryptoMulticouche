@@ -17,7 +17,8 @@ Prototype expérimental de chiffrement par segments en Python.
 | Arbre de Merkle (SHA-256) | Engagement d'intégrité sur `nonce‖ciphertext` de tous les segments, vérifiable sans clé | `afkm/merkle.py` |
 | Ratchet (des deux côtés) | Chaque fichier est chiffré à une *époque* n ; l'émetteur et le destinataire font avancer leur clé à sens unique (HKDF) et **détruisent** les clés utilisées | `afkm/ratchet.py` |
 | Fichiers de clés | `state.json` (émetteur) et `recipient.json` (destinataire) chiffrés par mot de passe (scrypt + AES-256-GCM), écriture atomique | `afkm/keystore.py` |
-| Conteneur `.afkm` | En-tête (magic, époque, nb de segments, racine Merkle) + segments ; la racine est vérifiée avant tout déchiffrement | `afkm/container.py` |
+| Signature Ed25519 | L'émetteur signe l'en-tête (époque, nb de segments, racine Merkle, donc tout le chiffré) ; le destinataire ne détient que la clé publique : il ne peut pas fabriquer de fichier valide | `afkm/container.py` |
+| Conteneur `.afkm` (v2) | En-tête (magic, époque, nb de segments, racine Merkle) + segments + signature ; la signature puis la racine sont vérifiées avant tout déchiffrement | `afkm/container.py` |
 
 Les fichiers sont découpés en segments de 1 Mo.
 
@@ -39,6 +40,7 @@ python afkm\main.py                          # démo en mémoire (2 fichiers, 2 
 python afkm\main.py data\bigfile.bin         # démo sur un fichier au choix
 python afkm\main.py init                       # crée keys\sender\state.json et keys\recipient\recipient.json
 python afkm\main.py encrypt data\sample.txt    # écrit data\sample.txt.afkm
+python afkm\main.py verify data\sample.txt.afkm    # signature + Merkle seulement, sans rien consommer
 python afkm\main.py decrypt data\sample.txt.afkm   # écrit data\sample.txt.dec (UNE SEULE fois par fichier)
 ```
 
@@ -54,6 +56,15 @@ Chaque commande accepte un dossier en dernier argument :
 `init [DOSSIER_EMETTEUR] [DOSSIER_DESTINATAIRE]`, `encrypt FICHIER [DOSSIER_EMETTEUR]`,
 `decrypt FICHIER [DOSSIER_DESTINATAIRE]`. Par défaut : `keys\sender` et
 `keys\recipient` (ignorés par git).
+
+**Signature** : `init` génère une paire Ed25519. La clé privée reste dans
+`sender\state.json` ; la clé publique est enregistrée dans `recipient\recipient.json`
+et son empreinte (SHA-256, 32 premiers caractères hexadécimaux) est affichée.
+`encrypt` signe chaque fichier. `decrypt` et `verify` contrôlent la signature
+**avant** de lire un seul segment ou de dériver une clé : un fichier fabriqué par
+quelqu'un d'autre (y compris par le destinataire, qui connaît les clés d'époque mais
+pas la clé de signature) est refusé, et l'époque de l'en-tête est authentifiée. Les
+fichiers `AFKM1` (non signés) sont refusés pour empêcher un retour à l'ancien format.
 
 **Fonctionnement du ratchet** : `init` génère `root0`, la clé de l'époque 0, et
 chaque côté n'en garde que son propre état (`sender\state.json`,
@@ -87,6 +98,7 @@ Generating root key...
 Encrypting segments...
 Building Merkle tree...
 Epochs: 0 -> 1 (sender now at 2)
+Forged signature rejected.
 Recipient decrypted both (next epoch 2, keys kept: 0).
 Replay rejected: epoch 0 key destroyed.
 Wrong-epoch key rejected (InvalidTag).
@@ -135,9 +147,10 @@ Fichier de 100 Mo (`fsutil file createnew data\bigfile.bin 104857600`),
   Avant le passage en flux, `encrypt` et `decrypt` montaient à ~424 Mo pour 100 Mo.
 - Les durées incluent le démarrage de Python et le déverrouillage des clés par
   scrypt (~0,3 s ; `encrypt` le fait deux fois : lecture puis réécriture de l'état).
-- Le conteneur `.afkm` pèse 3 438 octets de plus que l'original (46 octets
-  d'en-tête + 32 octets par segment de 1 Mo). Le fichier déchiffré est identique
-  à l'original (`cmp`).
+- Le conteneur `.afkm` pèse 3 310 octets de plus que l'original (46 octets
+  d'en-tête, 32 octets par segment de 1 Mo, 64 octets de signature). Le fichier
+  déchiffré est identique à l'original (`cmp`). La vérification seule (`verify`)
+  d'un fichier de 100 Mo prend ~0,8 s.
 
 ```powershell
 $env:AFKM_SENDER_PASSWORD="..."; $env:AFKM_RECIPIENT_PASSWORD="..."
@@ -160,17 +173,18 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
   effacement sécurisé du support.
 - Le décalage d'époque suppose que les deux côtés restent synchronisés ;
   retrouver l'époque n coûte n dérivations HKDF.
-- La racine Merkle de l'en-tête détecte la corruption mais n'est pas signée :
-  un attaquant pouvant réécrire tout le fichier peut en produire une valide
-  (l'authentification GCM par segment l'empêche toutefois de forger du contenu).
+- **La clé publique de l'émetteur est l'ancre de confiance** : elle est stockée dans
+  `recipient.json` (protégé par mot de passe) et son empreinte est affichée par `init`.
+  Il n'y a ni rotation ni révocation de la clé de signature. Qui vole le dossier de
+  l'émetteur peut signer de nouveaux fichiers.
 - La sécurité réelle repose sur AES-256-GCM, HKDF-SHA256 et le générateur
   aléatoire du système. L'architecture de dérivation et de ratchet relève
   de la recherche, pas d'une preuve de sécurité.
 
 ## Pistes pour la v2
 
-ML-KEM-1024, BLAKE3, signatures Ed25519, compression, multi-threading,
-signature de l'origine (Ed25519), clés publiques à usage unique.
+ML-KEM-1024, BLAKE3, compression, multi-threading,
+rotation et révocation de la clé de signature, clés publiques à usage unique.
 
 ## Licence
 

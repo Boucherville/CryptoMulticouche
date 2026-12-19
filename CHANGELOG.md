@@ -3,6 +3,31 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [Non publié]
+
+> **Rupture de compatibilité** : nouveau format de conteneur `AFKM2` (signé). Les
+> fichiers `.afkm` de la 0.2.0 (`AFKM1`, non signés) sont refusés, et les fichiers de
+> clés de la 0.2.0 ne sont plus lus. Recréer les clés avec `init` et rechiffrer.
+
+### Ajouté
+- **Signature Ed25519 de l'origine** : l'émetteur signe l'en-tête (époque, nombre de
+  segments, racine Merkle) ; le destinataire ne garde que la clé publique, dans
+  `recipient.json`. La signature est vérifiée avant toute lecture de segment ou
+  dérivation de clé ; l'époque est donc authentifiée. `init` affiche l'empreinte de la
+  clé publique.
+- Commande `verify FICHIER [DOSSIER_DESTINATAIRE]` : signature et racine Merkle
+  seulement, sans consommer de clé ni modifier l'état.
+
+### Modifié
+- Conteneur `AFKM2` : signature de 64 octets en fin de fichier. Les conteneurs
+  `AFKM1` sont refusés (protection contre le retour à un format non signé).
+- `state.json` contient désormais aussi la clé de signature ; `recipient.json` la clé
+  publique.
+
+### Corrigé
+- Documentation : le surcoût du conteneur était annoncé à 3 438 octets pour 100 Mo ;
+  il est de 3 246 octets (3 310 avec la signature).
+
 ## [0.2.0] - 2026-12-19
 
 > **Rupture de compatibilité** : les fichiers de clés de la 0.1.0 (en clair) ne

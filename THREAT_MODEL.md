@@ -10,12 +10,13 @@
 | Menace | Protection |
 |---|---|
 | Lecture d'un fichier `.afkm` au repos ou en transit | AES-256-GCM, clé distincte par segment (HKDF) |
-| Modification d'un segment | Tag GCM ; racine Merkle de l'en-tête |
+| Modification d'un segment | Tag GCM ; racine Merkle de l'en-tête ; signature Ed25519 |
+| Fichier fabriqué par un tiers, ou par le destinataire | Signature Ed25519 vérifiée avant tout (le destinataire n'a que la clé publique) |
 | Réordonnancement ou troncature des segments | Index et nombre de segments dans l'AAD |
 | Vol des fichiers de clés sur le disque (sans le mot de passe) | scrypt (N=2^17) + AES-256-GCM, paramètres authentifiés |
 | Vol de l'état du destinataire **après** déchiffrement | La clé d'un fichier est détruite dès qu'il est déchiffré : les fichiers déjà déchiffrés restent illisibles |
 | Rejeu d'un fichier déjà déchiffré | Refusé (clé détruite) |
-| Faux numéro d'époque dans l'en-tête | Non authentifié : la clé candidate est calculée sans toucher à l'état, qui n'avance qu'après authentification ; écart limité à 1 000 |
+| Faux numéro d'époque dans l'en-tête | Signé ; en plus, la clé candidate est calculée sans toucher à l'état, qui n'avance qu'après authentification ; écart limité à 1 000 |
 | Vol de l'état de l'émetteur **après** l'envoi | Les fichiers des époques déjà passées restent illisibles : l'état ne contient que la clé de l'époque courante, et le ratchet est à sens unique |
 
 ## Ce qu'AFKM ne protège pas
@@ -28,9 +29,12 @@
   l'enregistrement de l'état et le renommage laisse le clair dans `*.dec.tmp`.
 - **Destinataire malveillant ou compromis avant réception** : il détient les clés
   des époques futures et peut en dériver de nouvelles.
-- **Authenticité de l'origine** : la clé est symétrique. Le destinataire (ou
-  quiconque détient l'état du destinataire) peut fabriquer un fichier valide « de la part » de
-  l'émetteur. Pas de non-répudiation.
+- **Ancre de confiance de la clé publique** : la signature ne vaut que si la clé
+  publique de `recipient.json` est la bonne. Comparer l'empreinte affichée par `init`
+  si les dossiers voyagent séparément. Pas de rotation ni de révocation.
+- **Vol du dossier de l'émetteur** : il contient la clé de signature et la clé
+  d'époque courante ; l'attaquant peut signer et chiffrer de nouveaux fichiers
+  (pas lire les anciens).
 - **Retour en arrière de l'émetteur** : restaurer une ancienne sauvegarde de
   `state.json` réutilise la clé d'une époque déjà passée (les nonces restent
   aléatoires, mais la garantie « une époque = un fichier » disparaît). Le
@@ -55,7 +59,8 @@
    chiffré, remplacement atomique ; un crash peut sauter une époque, jamais la réutiliser).
 4. ~~Ratchet côté destinataire~~ (fait : clé détruite après usage, clés sautées
    conservées, rejeu refusé).
-5. Signer l'origine (Ed25519) si l'authenticité compte.
+5. ~~Signer l'origine~~ (fait : Ed25519, vérifiée avant tout déchiffrement).
+   Reste : rotation et révocation de la clé de signature.
 6. Audit cryptographique indépendant.
 
 En attendant, pour protéger de vraies données, préférer un outil éprouvé
