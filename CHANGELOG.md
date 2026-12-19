@@ -1,37 +1,41 @@
 # Changelog
 
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
-Première version : prototype de recherche, non audité.
+Prototype de recherche, non audité.
 
-## [Non publié]
+## [0.2.0] - 2026-12-19
+
+> **Rupture de compatibilité** : les fichiers de clés de la 0.1.0 (en clair) ne
+> sont plus lus et les fichiers `.afkm` chiffrés avec eux ne peuvent plus être
+> déchiffrés. Recréer les clés avec `init`. Le format `.afkm` lui-même n'a pas changé.
 
 ### Ajouté
-- Fichiers de clés (`root.key`, `state.json`) chiffrés par mot de passe :
-  scrypt (N=2^17) puis AES-256-GCM, paramètres authentifiés, écriture atomique.
-  Mots de passe saisis à l'invite ou via `AFKM_SENDER_PASSWORD` /
-  `AFKM_RECIPIENT_PASSWORD`.
-- `THREAT_MODEL.md` (brouillon).
-- Chiffrement et déchiffrement **en flux** (`write_stream`, `decrypt_stream`) :
-  mémoire indépendante de la taille du fichier (100 Mo : ~424 Mo -> ~151 Mo, dont
-  128 Mo de scrypt). Même format `.afkm` qu'avant.
-- Sorties écrites dans un fichier temporaire puis renommées : un échec
-  d'authentification ne laisse aucun fichier partiel.
-- Longueur de segment bornée (64 Mo) à la lecture d'un conteneur non fiable.
-
+- **Clés protégées par mot de passe** : `state.json` (émetteur) et
+  `recipient.json` (destinataire) sont chiffrés par scrypt (N=2^17) puis
+  AES-256-GCM, avec paramètres authentifiés et écriture atomique. Mots de passe
+  saisis à l'invite ou via `AFKM_SENDER_PASSWORD` / `AFKM_RECIPIENT_PASSWORD`.
 - **Ratchet côté destinataire** (`RecipientState`) : la clé d'un fichier est
   détruite après son déchiffrement (confidentialité persistante contre le vol de
   l'état du destinataire, rejeu refusé). Les fichiers peuvent arriver dans le
-  désordre (clés sautées conservées, 1 000 au plus) ; écart d'époque limité à 1 000.
-  Le clair est publié seulement après l'enregistrement de l'état ; en cas d'échec
-  du renommage il reste dans `*.dec.tmp`.
+  désordre (clés sautées conservées, 1 000 au plus) ; écart d'époque limité à 1 000,
+  et un numéro d'époque forgé ne fait pas avancer l'état.
+- **Traitement en flux** (`write_stream`, `decrypt_stream`) : mémoire
+  indépendante de la taille du fichier (100 Mo : ~424 Mo -> ~151 Mo, dont 128 Mo
+  de scrypt).
+- Sorties écrites dans un fichier temporaire puis renommées : un échec
+  d'authentification ne laisse aucun fichier partiel. Le clair n'est publié
+  qu'après l'enregistrement de l'état ; si le renommage échoue, il reste dans
+  `*.dec.tmp`.
+- Longueur de segment bornée (64 Mo) à la lecture d'un conteneur non fiable.
+- `THREAT_MODEL.md` (brouillon), `SECURITY.md`, `CONTRIBUTING.md`.
 
 ### Modifié
-- **Rupture** : le destinataire ne conserve plus `root0` : `recipient\root.key`
-  est remplacé par `recipient\recipient.json`, et **un fichier ne se déchiffre
-  qu'une fois**. Recréer les clés avec `init`.
-- **Rupture** : les fichiers de clés en clair de la 0.1.0 ne sont plus lus ;
-  recréer les clés avec `init`.
-- `encrypt` enregistre l'état du ratchet avant d'écrire le fichier chiffré.
+- **Un fichier ne se déchiffre qu'une fois** (la clé est détruite) : conserver le
+  résultat `.dec`.
+- Le destinataire ne conserve plus `root0` : `recipient\root.key` est remplacé par
+  `recipient\recipient.json`.
+- `encrypt` enregistre l'état du ratchet avant d'écrire le fichier chiffré : un
+  crash peut sauter une époque, jamais en réutiliser une.
 
 ## [0.1.0] - 2026-12-11
 
