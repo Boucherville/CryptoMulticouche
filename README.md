@@ -114,6 +114,8 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
 
 ## Limites connues
 
+- **Le ratchet protège l'émetteur, pas le destinataire** : qui vole `root0`
+  ouvre tous les fichiers. Détails et autres limites : [THREAT_MODEL.md](THREAT_MODEL.md).
 - `init` crée les deux dossiers côte à côte ; il faut ensuite déplacer
   `keys\recipient` vers le destinataire (et le supprimer de la machine de
   l'émetteur). Les clés sont stockées en clair, sans chiffrement par mot de passe.
