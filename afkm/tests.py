@@ -129,7 +129,60 @@ def test_ratchet_state_and_key_at() -> None:
     assert RatchetState.new().key != RatchetState.new().key
 
 
-def test_cli_files_use_successive_epochs(tmp_path: Path) -> None:
+@pytest.fixture
+def fast_scrypt(monkeypatch: pytest.MonkeyPatch) -> None:
+    import keystore
+
+    monkeypatch.setattr(keystore, "SCRYPT_N", 2**10)
+    monkeypatch.setenv("AFKM_SENDER_PASSWORD", "sender-pw")
+    monkeypatch.setenv("AFKM_RECIPIENT_PASSWORD", "recipient-pw")
+
+
+def test_keystore_roundtrip_and_failures(fast_scrypt: None) -> None:
+    import json
+
+    from keystore import seal, unseal
+
+    blob = seal(b"secret", "pw")
+    assert b"secret" not in blob and unseal(blob, "pw") == b"secret"
+    assert seal(b"secret", "pw") != blob  # fresh salt and nonce
+    with pytest.raises(ValueError, match="Wrong password"):
+        unseal(blob, "other")
+    with pytest.raises(ValueError, match="Empty password"):
+        seal(b"x", "")
+    d = json.loads(blob)
+    d["ct"] = d["ct"][:-2] + ("00" if d["ct"][-2:] != "00" else "01")
+    with pytest.raises(ValueError, match="Wrong password"):
+        unseal(json.dumps(d).encode(), "pw")
+    d = json.loads(blob)
+    d["n"] = 2**11  # cost parameter is authenticated
+    with pytest.raises(ValueError, match="Wrong password"):
+        unseal(json.dumps(d).encode(), "pw")
+    d["n"] = 2**30
+    with pytest.raises(ValueError, match="Invalid scrypt cost"):
+        unseal(json.dumps(d).encode(), "pw")
+    d["n"] = 1000  # not a power of two
+    with pytest.raises(ValueError, match="Invalid scrypt cost"):
+        unseal(json.dumps(d).encode(), "pw")
+    d["kdf"] = "md5"
+    with pytest.raises(ValueError, match="Unsupported key file"):
+        unseal(json.dumps(d).encode(), "pw")
+    with pytest.raises(ValueError, match="Not a password-protected"):
+        unseal(b'{"epoch": 0, "key": "00"}', "pw")  # legacy plaintext state
+    with pytest.raises(ValueError, match="Not a password-protected"):
+        unseal(b"not json", "pw")
+
+
+def test_write_atomic(tmp_path: Path) -> None:
+    from keystore import write_atomic
+
+    f = tmp_path / "k"
+    write_atomic(f, b"one")
+    write_atomic(f, b"two")
+    assert f.read_bytes() == b"two" and [p.name for p in tmp_path.iterdir()] == ["k"]
+
+
+def test_cli_files_use_successive_epochs(tmp_path: Path, fast_scrypt: None) -> None:
     import main
     from container import unpack
 
@@ -137,6 +190,7 @@ def test_cli_files_use_successive_epochs(tmp_path: Path) -> None:
     main.main(["init", str(snd), str(rcp)])
     assert [p.name for p in snd.iterdir()] == ["state.json"]
     assert [p.name for p in rcp.iterdir()] == ["root.key"]
+    assert b"epoch" not in (snd / "state.json").read_bytes()  # sealed, not plaintext
     with pytest.raises(FileExistsError):
         main.main(["init", str(snd), str(rcp)])
 
@@ -155,9 +209,46 @@ def test_cli_files_use_successive_epochs(tmp_path: Path) -> None:
     plain = tmp_path / "x.bin"
     plain.write_bytes(b"x")
     main.main(["encrypt", str(plain), str(snd)])
-    assert main.cli_decrypt(plain.with_name("x.bin.afkm"), rcp).read_bytes() == b"x"
+    assert main.cli_decrypt(plain.with_name("x.bin.afkm"), rcp, "recipient-pw").read_bytes() == b"x"
     with pytest.raises(FileNotFoundError):
-        main.cli_decrypt(plain.with_name("x.bin.afkm"), tmp_path / "nokeys")
+        main.cli_decrypt(plain.with_name("x.bin.afkm"), tmp_path / "nokeys", "recipient-pw")
     # the sender directory alone cannot decrypt old files
     with pytest.raises(FileNotFoundError):
-        main.cli_decrypt(files[0].with_name("f0.txt.afkm"), snd)
+        main.cli_decrypt(files[0].with_name("f0.txt.afkm"), snd, "sender-pw")
+
+
+def test_cli_wrong_password_changes_nothing(tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    import main
+
+    snd, rcp = tmp_path / "sender", tmp_path / "recipient"
+    main.main(["init", str(snd), str(rcp)])
+    f = tmp_path / "a.txt"
+    f.write_bytes(b"hello")
+    before = (snd / "state.json").read_bytes()
+
+    monkeypatch.setenv("AFKM_SENDER_PASSWORD", "wrong")
+    with pytest.raises(SystemExit, match="Wrong password"):
+        main.main(["encrypt", str(f), str(snd)])
+    assert (snd / "state.json").read_bytes() == before
+    assert not f.with_name("a.txt.afkm").exists()
+
+    monkeypatch.setenv("AFKM_SENDER_PASSWORD", "sender-pw")
+    main.main(["encrypt", str(f), str(snd)])
+    monkeypatch.setenv("AFKM_RECIPIENT_PASSWORD", "wrong")
+    with pytest.raises(SystemExit, match="Wrong password"):
+        main.main(["decrypt", str(f.with_name("a.txt.afkm")), str(rcp)])
+
+
+def test_get_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    import main
+
+    monkeypatch.delenv("AFKM_SENDER_PASSWORD", raising=False)
+    answers = iter(["pw", "pw"])
+    monkeypatch.setattr("getpass.getpass", lambda _p: next(answers))
+    assert main.get_password("sender", confirm=True) == "pw"
+    answers = iter(["a", "b"])
+    with pytest.raises(ValueError, match="do not match"):
+        main.get_password("sender", confirm=True)
+    monkeypatch.setattr("getpass.getpass", lambda _p: "")
+    with pytest.raises(ValueError, match="Empty password"):
+        main.get_password("sender")

@@ -16,6 +16,7 @@ Prototype expérimental de chiffrement par segments en Python.
 | AAD (index + nombre de segments) | Lie chaque segment à sa position : réordonner ou tronquer fait échouer l'authentification | `afkm/crypto.py` |
 | Arbre de Merkle (SHA-256) | Engagement d'intégrité sur `nonce‖ciphertext` de tous les segments, vérifiable sans clé | `afkm/merkle.py` |
 | Ratchet | Chaque fichier est chiffré à une *époque* n ; la clé d'époque avance à sens unique (HKDF) après chaque chiffrement | `afkm/ratchet.py` |
+| Fichiers de clés | `root.key` et `state.json` chiffrés par mot de passe (scrypt + AES-256-GCM), écriture atomique | `afkm/keystore.py` |
 | Conteneur `.afkm` | En-tête (magic, époque, nb de segments, racine Merkle) + segments ; la racine est vérifiée avant tout déchiffrement | `afkm/container.py` |
 
 Les fichiers sont découpés en segments de 1 Mo.
@@ -40,6 +41,14 @@ python afkm\main.py init                       # crée keys\sender\state.json et
 python afkm\main.py encrypt data\sample.txt    # écrit data\sample.txt.afkm
 python afkm\main.py decrypt data\sample.txt.afkm   # écrit data\sample.txt.dec
 ```
+
+**Mots de passe** : `root.key` et `state.json` sont chiffrés (scrypt, N=2^17,
+puis AES-256-GCM). Chaque rôle a son propre mot de passe, demandé à la saisie
+(`init` le demande deux fois). Pour les scripts, les variables d'environnement
+`AFKM_SENDER_PASSWORD` et `AFKM_RECIPIENT_PASSWORD` le remplacent ; attention,
+une variable d'environnement est lisible par les autres processus de la session.
+Un mauvais mot de passe ne modifie rien. Les fichiers de clés des versions
+précédentes (en clair) doivent être recréés avec `init`.
 
 Chaque commande accepte un dossier en dernier argument :
 `init [DOSSIER_EMETTEUR] [DOSSIER_DESTINATAIRE]`, `encrypt FICHIER [DOSSIER_EMETTEUR]`,
@@ -118,7 +127,8 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
   ouvre tous les fichiers. Détails et autres limites : [THREAT_MODEL.md](THREAT_MODEL.md).
 - `init` crée les deux dossiers côte à côte ; il faut ensuite déplacer
   `keys\recipient` vers le destinataire (et le supprimer de la machine de
-  l'émetteur). Les clés sont stockées en clair, sans chiffrement par mot de passe.
+  l'émetteur). Un mot de passe faible reste attaquable par force brute si le
+  fichier de clé est volé.
 - L'écrasement de l'ancienne clé est un simple réécriture de fichier, sans
   effacement sécurisé du support.
 - Le décalage d'époque suppose que les deux côtés restent synchronisés ;

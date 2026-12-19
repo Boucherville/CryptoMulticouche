@@ -2,16 +2,21 @@
 
     main.py [FILE]                 demo: two files, two epochs, in memory
     main.py init [SENDER_DIR] [RECIPIENT_DIR]   root.key -> recipient, state.json -> sender
+                                                (both password-protected; prompt, or
+                                                AFKM_SENDER_PASSWORD / AFKM_RECIPIENT_PASSWORD)
     main.py encrypt FILE [SENDER_DIR]           write FILE.afkm, advance the ratchet
     main.py decrypt FILE.afkm [RECIPIENT_DIR]
 """
+import getpass
 import json
+import os
 import sys
 from pathlib import Path
 
 from container import pack, unpack
 from crypto import decrypt_data, encrypt_data, generate_root_key
 from cryptography.exceptions import InvalidTag
+from keystore import seal, unseal, write_atomic
 from ratchet import RatchetState, key_at
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -60,36 +65,52 @@ def demo(path: str | None) -> None:
     print("Encryption completed.")
 
 
-def _save_state(sender_dir: Path, state: RatchetState) -> None:
-    (sender_dir / "state.json").write_text(json.dumps({"epoch": state.epoch, "key": state.key.hex()}))
+def get_password(role: str, confirm: bool = False) -> str:
+    """AFKM_<ROLE>_PASSWORD from the environment (scripts/CI), else an interactive prompt."""
+    pw = os.environ.get(f"AFKM_{role.upper()}_PASSWORD")
+    if pw is None:
+        pw = getpass.getpass(f"Password for the {role} keys: ")
+        if confirm and getpass.getpass("Confirm password: ") != pw:
+            raise ValueError("Passwords do not match")
+    if not pw:
+        raise ValueError("Empty password")
+    return pw
 
 
-def cli_init(sender_dir: Path, recipient_dir: Path) -> None:
+def _save_state(sender_dir: Path, state: RatchetState, password: str) -> None:
+    payload = json.dumps({"epoch": state.epoch, "key": state.key.hex()}).encode()
+    write_atomic(sender_dir / "state.json", seal(payload, password))
+
+
+def cli_init(sender_dir: Path, recipient_dir: Path, sender_pw: str, recipient_pw: str) -> None:
     """Generate root0: the recipient keeps it, the sender keeps only the ratchet state."""
     if (sender_dir / "state.json").exists() or (recipient_dir / "root.key").exists():
         raise FileExistsError("Keys already initialised; refusing to overwrite")
     sender_dir.mkdir(parents=True, exist_ok=True)
     recipient_dir.mkdir(parents=True, exist_ok=True)
     root = generate_root_key()
-    (recipient_dir / "root.key").write_text(root.hex())
-    _save_state(sender_dir, RatchetState.new(root))
+    write_atomic(recipient_dir / "root.key", seal(root, recipient_pw))
+    _save_state(sender_dir, RatchetState.new(root), sender_pw)
     print(f"Sender state: {sender_dir / 'state.json'}")
     print(f"Recipient key: {recipient_dir / 'root.key'}")
 
 
-def cli_encrypt(src: Path, sender_dir: Path) -> Path:
-    s = json.loads((sender_dir / "state.json").read_text())
+def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
+    s = json.loads(unseal((sender_dir / "state.json").read_bytes(), password))
     state = RatchetState(s["epoch"], bytes.fromhex(s["key"]))
     epoch = state.epoch
     out = src.with_name(src.name + ".afkm")
-    out.write_bytes(encrypt_file(src.read_bytes(), state))
-    _save_state(sender_dir, state)
+    blob = encrypt_file(src.read_bytes(), state)
+    # Persist the advanced state first: a crash can skip an epoch (harmless)
+    # but can never reuse one.
+    _save_state(sender_dir, state, password)
+    write_atomic(out, blob)
     print(f"{out} (epoch {epoch}; ratchet now at {state.epoch})")
     return out
 
 
-def cli_decrypt(src: Path, recipient_dir: Path) -> Path:
-    root = bytes.fromhex((recipient_dir / "root.key").read_text())
+def cli_decrypt(src: Path, recipient_dir: Path, password: str) -> Path:
+    root = unseal((recipient_dir / "root.key").read_bytes(), password)
     out = src.with_suffix(".dec") if src.suffix == ".afkm" else src.with_name(src.name + ".dec")
     out.write_bytes(decrypt_blob(src.read_bytes(), root))
     print(out)
@@ -99,14 +120,21 @@ def cli_decrypt(src: Path, recipient_dir: Path) -> Path:
 def main(argv: list[str] | None = None) -> None:
     args = sys.argv[1:] if argv is None else argv
     cmd, rest = (args[0], args[1:]) if args else ("", [])
-    if cmd == "init":
-        cli_init(Path(rest[0]) if rest else SENDER_DIR, Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR)
-    elif cmd == "encrypt" and rest:
-        cli_encrypt(Path(rest[0]), Path(rest[1]) if len(rest) > 1 else SENDER_DIR)
-    elif cmd == "decrypt" and rest:
-        cli_decrypt(Path(rest[0]), Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR)
-    else:
-        demo(args[0] if args else None)
+    try:
+        if cmd == "init":
+            sender = Path(rest[0]) if rest else SENDER_DIR
+            recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
+            cli_init(sender, recipient, get_password("sender", True), get_password("recipient", True))
+        elif cmd == "encrypt" and rest:
+            sender = Path(rest[1]) if len(rest) > 1 else SENDER_DIR
+            cli_encrypt(Path(rest[0]), sender, get_password("sender"))
+        elif cmd == "decrypt" and rest:
+            recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
+            cli_decrypt(Path(rest[0]), recipient, get_password("recipient"))
+        else:
+            demo(args[0] if args else None)
+    except ValueError as e:
+        sys.exit(f"Error: {e}")
 
 
 if __name__ == "__main__":

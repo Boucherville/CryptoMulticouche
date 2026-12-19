@@ -3,6 +3,20 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Première version : prototype de recherche, non audité.
 
+## [Non publié]
+
+### Ajouté
+- Fichiers de clés (`root.key`, `state.json`) chiffrés par mot de passe :
+  scrypt (N=2^17) puis AES-256-GCM, paramètres authentifiés, écriture atomique.
+  Mots de passe saisis à l'invite ou via `AFKM_SENDER_PASSWORD` /
+  `AFKM_RECIPIENT_PASSWORD`.
+- `THREAT_MODEL.md` (brouillon).
+
+### Modifié
+- **Rupture** : les fichiers de clés en clair de la 0.1.0 ne sont plus lus ;
+  recréer les clés avec `init`.
+- `encrypt` enregistre l'état du ratchet avant d'écrire le fichier chiffré.
+
 ## [0.1.0] - 2026-12-11
 
 ### Ajouté

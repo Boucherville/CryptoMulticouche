@@ -11,6 +11,7 @@
 | Lecture d'un fichier `.afkm` au repos ou en transit | AES-256-GCM, clé distincte par segment (HKDF) |
 | Modification d'un segment | Tag GCM ; racine Merkle de l'en-tête |
 | Réordonnancement ou troncature des segments | Index et nombre de segments dans l'AAD |
+| Vol des fichiers de clés sur le disque (sans le mot de passe) | scrypt (N=2^17) + AES-256-GCM, paramètres authentifiés |
 | Vol de l'état de l'émetteur **après** l'envoi | Les fichiers des époques déjà passées restent illisibles : l'état ne contient que la clé de l'époque courante, et le ratchet est à sens unique |
 
 ## Ce qu'AFKM ne protège pas
@@ -27,7 +28,9 @@
   garantie d'« une époque = un fichier » disparaît).
 - **Machine compromise pendant l'usage** : logiciel malveillant, lecture de la
   mémoire, enregistreur de frappe.
-- **Clés au repos** : `root.key` et `state.json` sont en clair sur le disque.
+- **Mot de passe faible ou volé** : les clés au repos sont chiffrées (scrypt +
+  AES-256-GCM), mais un mot de passe faible tombe à la force brute hors ligne,
+  et l'usage de `AFKM_*_PASSWORD` expose le mot de passe aux autres processus.
 - **Métadonnées** : taille, nombre de segments et numéro d'époque sont visibles.
 - **Canaux auxiliaires** (temps d'exécution, cache) : non étudiés.
 
@@ -35,9 +38,10 @@
 
 À faire, par ordre de priorité :
 
-1. Protéger les fichiers de clés par mot de passe (scrypt ou Argon2 + AES-GCM).
+1. ~~Protéger les fichiers de clés par mot de passe~~ (fait : scrypt + AES-GCM).
 2. Traiter les gros fichiers en flux, sans tout charger en mémoire.
-3. Écriture atomique de l'état du ratchet, pour qu'un crash ne le corrompe pas.
+3. ~~Écriture atomique de l'état du ratchet~~ (fait : état écrit avant le fichier
+   chiffré, remplacement atomique ; un crash peut sauter une époque, jamais la réutiliser).
 4. Décider du ratchet côté destinataire (confidentialité persistante réelle) ou
    assumer l'asymétrie ci-dessus.
 5. Signer l'origine (Ed25519) si l'authenticité compte.
