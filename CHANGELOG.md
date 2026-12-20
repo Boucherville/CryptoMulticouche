@@ -3,7 +3,7 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
-## [Non publié]
+## [0.7.0] - 2026-12-20
 
 > **Rupture de compatibilité (révocation uniquement)** : les certificats de révocation des 0.5.0 et 0.6.0 (`AFKMV1`) ne sont plus acceptés ; en refaire avec `revoke`. Formats `.afkm` et fichiers de clés lisibles tels quels.
 
