@@ -42,6 +42,8 @@ python afkm\main.py init                       # crée keys\sender\state.json et
 python afkm\main.py encrypt data\sample.txt    # écrit data\sample.txt.afkm
 python afkm\main.py verify data\sample.txt.afkm    # signature + Merkle seulement, sans rien consommer
 python afkm\main.py decrypt data\sample.txt.afkm   # écrit data\sample.txt.dec (UNE SEULE fois par fichier)
+python afkm\main.py rotate-key                      # nouvelle clé de signature + keys\sender\rotation.afkmrot
+python afkm\main.py accept-rotation rotation.afkmrot   # côté destinataire : fait confiance à la nouvelle clé
 ```
 
 **Mots de passe** : `state.json` et `recipient.json` sont chiffrés (scrypt, N=2^17,
@@ -175,8 +177,13 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
   retrouver l'époque n coûte n dérivations HKDF.
 - **La clé publique de l'émetteur est l'ancre de confiance** : elle est stockée dans
   `recipient.json` (protégé par mot de passe) et son empreinte est affichée par `init`.
-  Il n'y a ni rotation ni révocation de la clé de signature. Qui vole le dossier de
-  l'émetteur peut signer de nouveaux fichiers.
+  `rotate-key` / `accept-rotation` permettent une rotation **planifiée** : l'ancienne
+  clé signe la nouvelle, le destinataire n'accepte que si la signature correspond à la
+  clé qu'il connaît déjà. Après acceptation, les fichiers signés par l'ancienne clé sont
+  refusés : déchiffrer ce qui est en transit avant d'accepter. Ce n'est **pas** une
+  révocation : qui vole le dossier de l'émetteur peut signer de nouveaux fichiers, et
+  même une rotation vers sa propre clé. En cas de vol, refaire `init` et comparer la
+  nouvelle empreinte par un canal sûr.
 - La sécurité réelle repose sur AES-256-GCM, HKDF-SHA256 et le générateur
   aléatoire du système. L'architecture de dérivation et de ratchet relève
   de la recherche, pas d'une preuve de sécurité.
@@ -184,7 +191,7 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
 ## Pistes pour la v2
 
 ML-KEM-1024, BLAKE3, compression, multi-threading,
-rotation et révocation de la clé de signature, clés publiques à usage unique.
+révocation de la clé de signature, clés publiques à usage unique.
 
 ## Licence
 

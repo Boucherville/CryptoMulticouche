@@ -718,3 +718,53 @@ def test_recipient_state_rejects_too_many_skipped() -> None:
     d = {"next": n + 1, "key": "00" * 32, "skipped": {str(i): "00" * 32 for i in range(n)}}
     with pytest.raises(ValueError):
         RecipientState.from_dict(d)
+
+
+def test_rotation_roundtrip(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    snd, rcp, encs, plains = _cli_setup(tmp_path, 2)
+    rot = tmp_path / "rot.afkmrot"
+    main.main(["rotate-key", str(snd), str(rot)])
+    # Not accepted yet: files from the new key are refused, old ones still work.
+    f = tmp_path / "new.txt"
+    f.write_bytes(b"after rotation")
+    main.main(["encrypt", str(f), str(snd)])
+    with pytest.raises(SystemExit, match="Signature"):
+        main.main(["decrypt", str(tmp_path / "new.txt.afkm"), str(rcp)])
+    main.main(["decrypt", str(encs[0]), str(rcp)])
+    assert encs[0].with_suffix(".dec").read_bytes() == plains[0]
+    main.main(["accept-rotation", str(rot), str(rcp)])
+    main.main(["decrypt", str(tmp_path / "new.txt.afkm"), str(rcp)])
+    assert (tmp_path / "new.txt.dec").read_bytes() == b"after rotation"
+    # Old-key files are now refused; the rotation cannot be replayed.
+    with pytest.raises(SystemExit, match="Signature"):
+        main.main(["decrypt", str(encs[1]), str(rcp)])
+    with pytest.raises(SystemExit, match="trusted"):
+        main.main(["accept-rotation", str(rot), str(rcp)])
+
+
+def test_rotation_rejects_forgery_and_garbage() -> None:
+    import rotation
+
+    old, other, new = (Ed25519PrivateKey.generate() for _ in range(3))
+    blob = rotation.make(old, new.public_key())
+    assert rotation.verify(blob, old.public_key()).public_bytes_raw() == new.public_key().public_bytes_raw()
+    with pytest.raises(ValueError, match="trusted"):
+        rotation.verify(blob, other.public_key())
+    with pytest.raises(ValueError, match="trusted"):  # swapped successor
+        rotation.verify(blob[:8] + other.public_key().public_bytes_raw() + blob[40:], old.public_key())
+    with pytest.raises(ValueError, match="Not an AFKM"):
+        rotation.verify(b"junk", old.public_key())
+    with pytest.raises(ValueError, match="Not an AFKM"):
+        rotation.verify(blob[:-1], old.public_key())
+
+
+def test_rotate_key_failure_keeps_old_key(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+    before = (snd / "state.json").read_bytes()
+    with pytest.raises(SystemExit):
+        main.main(["rotate-key", str(snd), str(tmp_path / "nodir" / "rot")])
+    assert (snd / "state.json").read_bytes() == before

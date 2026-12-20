@@ -31,6 +31,6 @@ faiblesses du ratchet ou du format `.afkm`, fuite de clé.
 
 Hors périmètre, car déjà documentés dans la section « Limites connues »
 du README et dans `THREAT_MODEL.md` : mot de passe faible (force brute hors ligne
-sur un fichier de clés volé), absence d'effacement sécurisé, absence de rotation et
-de révocation de la clé de signature, métadonnées visibles (taille, nombre de
+sur un fichier de clés volé), absence d'effacement sécurisé, absence de révocation
+de la clé de signature (la rotation planifiée existe), métadonnées visibles (taille, nombre de
 segments, époque), déchiffrement unique.

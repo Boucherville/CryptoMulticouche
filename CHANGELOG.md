@@ -3,6 +3,13 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [Non publié]
+
+### Ajouté
+
+- Rotation de la clé de signature : `rotate-key` (émetteur) produit un fichier `.afkmrot` signé par l'ancienne clé ; `accept-rotation` (destinataire) ne l'accepte que s'il est signé par la clé déjà approuvée. Pas une révocation : voir README.
+- Le dossier destinataire est verrouillé pendant `decrypt` et `accept-rotation`.
+
 ## [0.3.1] - 2026-12-20
 
 Correctifs issus d'une revue de code. Format `AFKM2` et fichiers de clés inchangés.

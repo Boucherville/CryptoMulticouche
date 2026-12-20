@@ -8,6 +8,9 @@
     main.py encrypt FILE [SENDER_DIR]           write signed FILE.afkm, advance the ratchet
     main.py decrypt FILE.afkm [RECIPIENT_DIR]   verify signature, decrypt once, destroy the key
     main.py verify FILE.afkm [RECIPIENT_DIR]    check signature and Merkle root only (no state change)
+    main.py rotate-key [SENDER_DIR] [OUT]       new signing key; OUT (default SENDER_DIR/rotation.afkmrot)
+                                                is signed by the old key, to hand to the recipient
+    main.py accept-rotation FILE [RECIPIENT_DIR]   trust the new key if the old one vouches for it
 """
 import getpass
 import hashlib
@@ -17,6 +20,7 @@ import struct
 import sys
 from pathlib import Path
 
+import rotation
 from container import decrypt_stream, pack, unpack, verify_stream, write_stream
 from crypto import decrypt_data, encrypt_data, generate_root_key
 from cryptography.exceptions import InvalidTag
@@ -47,6 +51,10 @@ def _private_raw(sk: Ed25519PrivateKey) -> bytes:
 
 def _public_raw(pk: Ed25519PublicKey) -> bytes:
     return pk.public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+
+def _fingerprint(pk: Ed25519PublicKey) -> str:
+    return hashlib.sha256(_public_raw(pk)).hexdigest()[:32]
 
 
 def encrypt_file(data: bytes, state: RatchetState, signer: Ed25519PrivateKey) -> bytes:
@@ -168,7 +176,7 @@ def cli_init(sender_dir: Path, recipient_dir: Path, sender_pw: str, recipient_pw
     _save_sender(sender_dir, RatchetState.new(root), signer, sender_pw)
     print(f"Sender state: {sender_dir / 'state.json'}")
     print(f"Recipient state: {recipient_dir / 'recipient.json'}")
-    print(f"Sender public key fingerprint: {hashlib.sha256(_public_raw(signer.public_key())).hexdigest()[:32]}")
+    print(f"Sender public key fingerprint: {_fingerprint(signer.public_key())}")
 
 
 def _tmp(path: Path) -> Path:
@@ -201,6 +209,29 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
     return out
 
 
+def cli_rotate_key(sender_dir: Path, out: Path, password: str) -> Path:
+    """Replace the signing key. The rotation file is written BEFORE the state: if we
+    crash in between, the old key is still in place and nothing was handed out."""
+    with dir_lock(sender_dir):
+        state, old = _load_sender(sender_dir, password)
+        new = Ed25519PrivateKey.generate()
+        write_atomic(out, rotation.make(old, new.public_key()))
+        _save_sender(sender_dir, state, new, password)
+    print(f"Rotation file: {out}")
+    print(f"Old key fingerprint: {_fingerprint(old.public_key())}")
+    print(f"New key fingerprint: {_fingerprint(new.public_key())}")
+    print("Files signed with the old key are refused once the recipient accepts the rotation.")
+    return out
+
+
+def cli_accept_rotation(src: Path, recipient_dir: Path, password: str) -> None:
+    with dir_lock(recipient_dir):
+        state, pub = _load_recipient(recipient_dir, password)
+        new = rotation.verify(src.read_bytes(), pub)
+        _save_recipient(recipient_dir, state, new, password)
+    print(f"Trusted sender key: {_fingerprint(pub)} -> {_fingerprint(new)}")
+
+
 def cli_verify(src: Path, recipient_dir: Path, password: str) -> None:
     """Signature and Merkle root only: no key is used and no state changes."""
     _, pub = _load_recipient(recipient_dir, password)
@@ -217,6 +248,11 @@ def cli_decrypt(src: Path, recipient_dir: Path, password: str) -> Path:
     A crash after the state is saved leaves the plaintext in OUT.tmp rather than
     losing it.
     """
+    with dir_lock(recipient_dir):
+        return _decrypt_locked(src, recipient_dir, password)
+
+
+def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
     state, pub = _load_recipient(recipient_dir, password)
     out = src.with_suffix(".dec") if src.suffix == ".afkm" else src.with_name(src.name + ".dec")
     tmp = _tmp(out)
@@ -245,6 +281,8 @@ def cli_decrypt(src: Path, recipient_dir: Path, password: str) -> Path:
 
 
 USAGE = """usage: main.py init [SENDER_DIR] [RECIPIENT_DIR]
+       main.py rotate-key [SENDER_DIR] [OUT]
+       main.py accept-rotation FILE [RECIPIENT_DIR]
        main.py encrypt FILE [SENDER_DIR]
        main.py decrypt FILE.afkm [RECIPIENT_DIR]
        main.py verify FILE.afkm [RECIPIENT_DIR]
@@ -259,6 +297,15 @@ def main(argv: list[str] | None = None) -> None:
             sender = Path(rest[0]) if rest else SENDER_DIR
             recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
             cli_init(sender, recipient, get_password("sender", True), get_password("recipient", True))
+        elif cmd == "rotate-key":
+            sender = Path(rest[0]) if rest else SENDER_DIR
+            out = Path(rest[1]) if len(rest) > 1 else sender / "rotation.afkmrot"
+            cli_rotate_key(sender, out, get_password("sender"))
+        elif cmd == "accept-rotation":
+            if not rest:
+                sys.exit(USAGE)
+            recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
+            cli_accept_rotation(Path(rest[0]), recipient, get_password("recipient"))
         elif cmd in ("encrypt", "verify", "decrypt"):
             if not rest:
                 sys.exit(USAGE)
