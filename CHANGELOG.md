@@ -3,6 +3,20 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [Non publié]
+
+> **Rupture de compatibilité (révocation uniquement)** : les certificats de révocation des 0.5.0 et 0.6.0 (`AFKMV1`) ne sont plus acceptés ; en refaire avec `revoke`. Formats `.afkm` et fichiers de clés lisibles tels quels.
+
+### Corrigé
+
+- Révocation : un attaquant qui détient la clé de signature volée pouvait faire pivoter le destinataire vers sa propre clé puis empêcher la révocation légitime. Le certificat (`AFKMV2`) s'applique désormais quelle que soit la clé approuvée ; un compteur de génération, mémorisé des deux côtés, refuse tout rejeu.
+- Si l'enregistrement de la nouvelle clé échoue, le certificat de rotation ou de révocation déjà écrit est supprimé.
+- `revoke` verrouille le dossier de révocation pendant la lecture de la clé.
+- `accept-revocation` indique combien de clés de l'ancienne chaîne sont abandonnées.
+- `decrypt` crée le clair en `0600` et refuse d'écraser un fichier existant (avant de consommer la clé).
+- Une commande mal orthographiée affiche l'usage au lieu de lancer la démo.
+- Fichier de clés corrompu : message clair au lieu d'une erreur hexadécimale ; coût scrypt maximal accepté ramené à 2^18.
+
 ## [0.6.0] - 2026-12-20
 
 ### Ajouté

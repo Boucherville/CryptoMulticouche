@@ -509,6 +509,7 @@ def test_cli_stolen_recipient_state_cannot_open_decrypted_files(tmp_path: Path, 
 
     _, rcp, encs, _ = _cli_setup(tmp_path, 2)
     main.main(["decrypt", str(encs[0]), str(rcp)])
+    encs[0].with_suffix(".dec").unlink()  # decrypt refuses to overwrite an existing output
     stolen = (rcp / "recipient.json").read_bytes()  # attacker copies the state now
     attacker = tmp_path / "attacker"
     attacker.mkdir()
@@ -830,7 +831,7 @@ def test_revocation_rejects_bad_inputs(tmp_path: Path, fast_scrypt: None, monkey
     other = Ed25519PrivateKey.generate()
     _, cur = main._load_recipient(rcp, "recipient-pw")
     new = Ed25519PrivateKey.generate().public_key()
-    forged.write_bytes(revocation.make(other, cur, new, os.urandom(32), "transfer-pw"))
+    forged.write_bytes(revocation.make(other, cur, new, os.urandom(32), "transfer-pw", 1))
     with pytest.raises(SystemExit, match="revocation key"):
         main.main(["accept-revocation", str(forged), str(rcp)])
     assert (rcp / "recipient.json").read_bytes() == before
@@ -879,7 +880,7 @@ def test_revocation_key_rotation(tmp_path: Path, fast_scrypt: None) -> None:
     _, cur = main._load_recipient(rcp, "recipient-pw")
     old_cert = tmp_path / "old.afkmrev"  # made with the OLD revocation key
     old_cert.write_bytes(
-        revocation.make(old_key, cur, Ed25519PrivateKey.generate().public_key(), os.urandom(32), "transfer-pw")
+        revocation.make(old_key, cur, Ed25519PrivateKey.generate().public_key(), os.urandom(32), "transfer-pw", 1)
     )
     main.main(["init", str(tmp_path / "s2"), str(tmp_path / "r2"), str(tmp_path / "rev2")])
     main.main(["rotate-revocation", str(revdir), str(rot)])
@@ -914,3 +915,103 @@ def test_rotate_revocation_failure_keeps_old_key(tmp_path: Path, fast_scrypt: No
     assert (revdir / "revocation.json").read_bytes() == before
     with pytest.raises(SystemExit, match="usage"):
         main.main(["accept-revocation-rotation"])
+
+
+def test_revocation_works_after_attacker_rotation(tmp_path: Path, fast_scrypt: None) -> None:
+    import shutil
+
+    import main
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 0)
+    stolen = tmp_path / "stolen"
+    shutil.copytree(snd, stolen)
+    # The attacker, holding the stolen signing key, rotates the recipient to his own key.
+    atk = tmp_path / "atk.rot"
+    main.main(["rotate-key", str(stolen), str(atk)])
+    main.main(["accept-rotation", str(atk), str(rcp)])
+    # The legitimate revocation still applies, whatever signing key is trusted now.
+    cert = tmp_path / "cert"
+    main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(cert)])
+    main.main(["accept-revocation", str(cert), str(rcp)])
+    f = tmp_path / "ok.txt"
+    f.write_bytes(b"legit")
+    main.main(["encrypt", str(f), str(snd)])
+    main.main(["decrypt", str(tmp_path / "ok.txt.afkm"), str(rcp)])
+    # Replay of the old certificate (rollback attempt) is refused.
+    with pytest.raises(SystemExit, match="already applied"):
+        main.main(["accept-revocation", str(cert), str(rcp)])
+
+
+def test_revocation_generation_increases(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 0)
+    c1, c2 = tmp_path / "c1", tmp_path / "c2"
+    main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(c1)])
+    main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(c2)])
+    main.main(["accept-revocation", str(c2), str(rcp)])  # skipping c1 is fine
+    with pytest.raises(SystemExit, match="already applied"):
+        main.main(["accept-revocation", str(c1), str(rcp)])  # older: refused
+
+
+def test_certificate_removed_if_state_save_fails(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+
+    def boom(*a: object, **k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(main, "_save_sender", boom)
+    for cmd, out in (("rotate-key", "r1"), ("revoke", "r2")):
+        args = [cmd, str(snd), str(tmp_path / "revocation" if cmd == "revoke" else tmp_path / out)]
+        if cmd == "revoke":
+            args.append(str(tmp_path / out))
+        with pytest.raises(SystemExit, match="disk full"):
+            main.main(args)
+        assert not (tmp_path / out).exists()
+
+
+def test_decrypt_refuses_to_overwrite(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    _, rcp, encs, _ = _cli_setup(tmp_path, 1)
+    encs[0].with_suffix(".dec").write_bytes(b"precious")
+    before = (rcp / "recipient.json").read_bytes()
+    with pytest.raises(SystemExit, match="already exists"):
+        main.main(["decrypt", str(encs[0]), str(rcp)])
+    assert encs[0].with_suffix(".dec").read_bytes() == b"precious"
+    assert (rcp / "recipient.json").read_bytes() == before  # no key burned
+
+
+def test_unknown_command_prints_usage() -> None:
+    import main
+
+    with pytest.raises(SystemExit, match="usage"):
+        main.main(["encrpyt", "secret.txt"])
+
+
+def test_unseal_reports_corrupt_fields() -> None:
+    import json
+
+    import keystore
+
+    blob = keystore.seal(b"x", "pw")
+    d = json.loads(blob)
+    d["salt"] = "zz"
+    with pytest.raises(ValueError, match="Not a password-protected"):
+        keystore.unseal(json.dumps(d).encode(), "pw")
+    d = json.loads(blob)
+    d["n"] = 2**20
+    with pytest.raises(ValueError, match="Invalid scrypt cost"):
+        keystore.unseal(json.dumps(d).encode(), "pw")
+
+
+def test_recipient_state_rejects_bad_generation() -> None:
+    from ratchet import RecipientState
+
+    d = {"next": 0, "key": "00" * 32, "skipped": {}, "generation": -1}
+    with pytest.raises(ValueError):
+        RecipientState.from_dict(d)

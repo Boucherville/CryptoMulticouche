@@ -14,7 +14,7 @@ VERSION = 1
 SCRYPT_N = 2**17  # ~128 MiB, a few hundred ms
 SCRYPT_R = 8
 SCRYPT_P = 1
-MAX_N = 2**20  # refuse absurd costs coming from an untrusted file
+MAX_N = 2**18  # ~256 MiB: refuse absurd costs coming from an untrusted file
 SALT_LEN = 16
 NONCE_LEN = 12
 
@@ -44,17 +44,17 @@ def unseal(blob: bytes, password: str) -> bytes:
     """Raises ValueError on a wrong password, corruption, or an unprotected/legacy file."""
     try:
         d = json.loads(blob)
-        if d["v"] != VERSION or d["kdf"] != "scrypt":
-            raise ValueError("Unsupported key file")
-        n = int(d["n"])
-        if not (2**10 <= n <= MAX_N) or n & (n - 1):
-            raise ValueError("Invalid scrypt cost in key file")
+        version, kdf, n = d["v"], d["kdf"], int(d["n"])
         salt, nonce, ct = (bytes.fromhex(d[k]) for k in ("salt", "nonce", "ct"))
-    except (KeyError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as e:
+    except (KeyError, TypeError, ValueError) as e:  # JSON and hex errors are ValueErrors
         raise ValueError(
             "Not a password-protected AFKM key file (unprotected files from older "
             "versions must be recreated with 'init')"
         ) from e
+    if version != VERSION or kdf != "scrypt":
+        raise ValueError("Unsupported key file")
+    if not (2**10 <= n <= MAX_N) or n & (n - 1):
+        raise ValueError("Invalid scrypt cost in key file")
     try:
         return AESGCM(_kdf(password, salt, n)).decrypt(nonce, ct, _aad(n))
     except InvalidTag as e:

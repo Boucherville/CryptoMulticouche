@@ -22,10 +22,11 @@ class RatchetState:
 
     epoch: int
     key: bytes
+    generation: int = 0  # number of revocations issued: only ever increases
 
     @classmethod
-    def new(cls, root: bytes | None = None) -> "RatchetState":
-        return cls(0, root if root is not None else generate_root_key())
+    def new(cls, root: bytes | None = None, generation: int = 0) -> "RatchetState":
+        return cls(0, root if root is not None else generate_root_key(), generation)
 
     def advance(self) -> None:
         self.key = ratchet(self.key)
@@ -48,10 +49,11 @@ class RecipientState:
     next_epoch: int
     key: bytes
     skipped: dict[int, bytes]
+    generation: int = 0  # last revocation applied; an older or equal certificate is refused
 
     @classmethod
-    def new(cls, root: bytes) -> "RecipientState":
-        return cls(0, root, {})
+    def new(cls, root: bytes, generation: int = 0) -> "RecipientState":
+        return cls(0, root, {}, generation)
 
     def candidate(self, epoch: int) -> bytes:
         """Key for `epoch` WITHOUT changing the state (the epoch field is not yet authenticated)."""
@@ -83,6 +85,7 @@ class RecipientState:
             "next": self.next_epoch,
             "key": self.key.hex(),
             "skipped": {str(e): k.hex() for e, k in self.skipped.items()},
+            "generation": self.generation,
         }
 
     @classmethod
@@ -91,6 +94,9 @@ class RecipientState:
             if not isinstance(d, dict):
                 raise TypeError("not a mapping")
             nxt, key, skipped = d["next"], bytes.fromhex(d["key"]), d["skipped"]
+            gen = d.get("generation", 0)
+            if not isinstance(gen, int) or isinstance(gen, bool) or gen < 0:
+                raise ValueError("bad generation")
             if not isinstance(nxt, int) or isinstance(nxt, bool) or nxt < 0:
                 raise ValueError("bad epoch")
             if len(key) != 32 or not isinstance(skipped, dict) or len(skipped) > MAX_SKIPPED_KEYS:
@@ -100,4 +106,4 @@ class RecipientState:
                 raise ValueError("bad skipped key")
         except (KeyError, ValueError, TypeError) as e:
             raise ValueError("Invalid recipient state") from e
-        return cls(nxt, key, sk)
+        return cls(nxt, key, sk, gen)

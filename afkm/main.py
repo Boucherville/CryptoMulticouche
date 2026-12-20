@@ -136,7 +136,12 @@ def get_password(role: str, confirm: bool = False) -> str:
 
 def _save_sender(sender_dir: Path, state: RatchetState, signer: Ed25519PrivateKey, password: str) -> None:
     payload = json.dumps(
-        {"epoch": state.epoch, "key": state.key.hex(), "signing_key": _private_raw(signer).hex()}
+        {
+            "epoch": state.epoch,
+            "key": state.key.hex(),
+            "signing_key": _private_raw(signer).hex(),
+            "generation": state.generation,
+        }
     ).encode()
     write_atomic(sender_dir / "state.json", seal(payload, password))
 
@@ -144,7 +149,7 @@ def _save_sender(sender_dir: Path, state: RatchetState, signer: Ed25519PrivateKe
 def _load_sender(sender_dir: Path, password: str) -> tuple[RatchetState, Ed25519PrivateKey]:
     d = json.loads(unseal((sender_dir / "state.json").read_bytes(), password))
     try:
-        state = RatchetState(int(d["epoch"]), bytes.fromhex(d["key"]))
+        state = RatchetState(int(d["epoch"]), bytes.fromhex(d["key"]), int(d.get("generation", 0)))
         signer = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(d["signing_key"]))
     except (KeyError, ValueError, TypeError) as e:
         raise ValueError(OLD_KEYS) from e
@@ -240,7 +245,7 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
         except BaseException:
             # Nothing was published, so the epoch was never used: give it back.
             # (A hard crash cannot run this; the recipient tolerates up to MAX_SKIP skipped epochs.)
-            _save_sender(sender_dir, RatchetState(epoch, key), signer, password)
+            _save_sender(sender_dir, RatchetState(epoch, key, state.generation), signer, password)
             raise
         finally:
             tmp.unlink(missing_ok=True)
@@ -255,7 +260,11 @@ def cli_rotate_key(sender_dir: Path, out: Path, password: str) -> Path:
         state, old = _load_sender(sender_dir, password)
         new = Ed25519PrivateKey.generate()
         write_atomic(out, rotation.make(old, new.public_key()))
-        _save_sender(sender_dir, state, new, password)
+        try:
+            _save_sender(sender_dir, state, new, password)
+        except BaseException:
+            out.unlink(missing_ok=True)  # never leave a certificate for a key that was not stored
+            raise
     print(f"Rotation file: {out}")
     print(f"Old key fingerprint: {_fingerprint(old.public_key())}")
     print(f"New key fingerprint: {_fingerprint(new.public_key())}")
@@ -274,14 +283,19 @@ def cli_accept_rotation(src: Path, recipient_dir: Path, password: str) -> None:
 def cli_revoke(sender_dir: Path, revocation_dir: Path, out: Path, sender_pw: str, revocation_pw: str, transfer_pw: str) -> Path:
     """Compromise recovery. Needs the OFFLINE revocation key. Writes the certificate
     BEFORE replacing the sender state, so a crash leaves the old state usable."""
-    rev = Ed25519PrivateKey.from_private_bytes(
-        unseal((revocation_dir / "revocation.json").read_bytes(), revocation_pw)
-    )
-    with dir_lock(sender_dir):
-        _, old = _load_sender(sender_dir, sender_pw)
+    with dir_lock(revocation_dir), dir_lock(sender_dir):
+        rev = Ed25519PrivateKey.from_private_bytes(
+            unseal((revocation_dir / "revocation.json").read_bytes(), revocation_pw)
+        )
+        state, old = _load_sender(sender_dir, sender_pw)
         new, root = Ed25519PrivateKey.generate(), generate_root_key()
-        write_atomic(out, revocation.make(rev, old.public_key(), new.public_key(), root, transfer_pw))
-        _save_sender(sender_dir, RatchetState.new(root), new, sender_pw)
+        gen = state.generation + 1
+        write_atomic(out, revocation.make(rev, old.public_key(), new.public_key(), root, transfer_pw, gen))
+        try:
+            _save_sender(sender_dir, RatchetState.new(root, gen), new, sender_pw)
+        except BaseException:
+            out.unlink(missing_ok=True)
+            raise
     print(f"Revocation certificate: {out}")
     print(f"Revoked key fingerprint: {_fingerprint(old.public_key())}")
     print(f"New sender key fingerprint: {_fingerprint(new.public_key())}")
@@ -291,13 +305,17 @@ def cli_revoke(sender_dir: Path, revocation_dir: Path, out: Path, sender_pw: str
 
 def cli_accept_revocation(src: Path, recipient_dir: Path, password: str, transfer_pw: str) -> None:
     with dir_lock(recipient_dir):
-        _, pub, rev = _load_recipient_full(recipient_dir, password)
+        old_state, pub, rev = _load_recipient_full(recipient_dir, password)
         if rev is None:
             raise ValueError("No revocation key in these key files (created before 0.5.0): recreate them with 'init'")
-        new, root = revocation.open_cert(src.read_bytes(), rev, pub, transfer_pw)
+        new, root, gen = revocation.open_cert(src.read_bytes(), rev, old_state.generation, transfer_pw)
         # Old skipped keys belong to the revoked chain: dropped on purpose.
-        _save_recipient(recipient_dir, RecipientState.new(root), new, password, rev)
+        _save_recipient(recipient_dir, RecipientState.new(root, gen), new, password, rev)
     print(f"Trusted sender key: {_fingerprint(pub)} -> {_fingerprint(new)} (ratchet restarted at epoch 0)")
+    print(
+        f"Dropped {len(old_state.skipped)} key(s) of the old chain: files from it that were not "
+        "decrypted yet can no longer be opened."
+    )
 
 
 def cli_rotate_revocation(revocation_dir: Path, out: Path, password: str) -> Path:
@@ -308,7 +326,11 @@ def cli_rotate_revocation(revocation_dir: Path, out: Path, password: str) -> Pat
         )
         new = Ed25519PrivateKey.generate()
         write_atomic(out, rotation.make(old, new.public_key(), revocation=True))
-        write_atomic(revocation_dir / "revocation.json", seal(_private_raw(new), password))
+        try:
+            write_atomic(revocation_dir / "revocation.json", seal(_private_raw(new), password))
+        except BaseException:
+            out.unlink(missing_ok=True)
+            raise
     print(f"Rotation file: {out}")
     print(f"Old revocation key fingerprint: {_fingerprint(old.public_key())}")
     print(f"New revocation key fingerprint: {_fingerprint(new.public_key())}")
@@ -348,7 +370,10 @@ def cli_decrypt(src: Path, recipient_dir: Path, password: str) -> Path:
 def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
     state, pub, rev = _load_recipient_full(recipient_dir, password)
     out = src.with_suffix(".dec") if src.suffix == ".afkm" else src.with_name(src.name + ".dec")
+    if out.exists():
+        raise FileExistsError(f"{out} already exists: move or delete it first")
     tmp = _tmp(out)
+    tmp.unlink(missing_ok=True)
     used: list[int] = []
 
     def key_for(epoch: int) -> bytes:
@@ -357,7 +382,8 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
 
     keep_tmp = False
     try:
-        with src.open("rb") as fin, tmp.open("wb") as fout:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        with src.open("rb") as fin, os.fdopen(fd, "wb") as fout:
             decrypt_stream(fin, fout, pub, key_for)
         state.consume(used[0])
         _save_recipient(recipient_dir, state, pub, password, rev)
@@ -442,8 +468,10 @@ def main(argv: list[str] | None = None) -> None:
                 recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
                 fn = cli_verify if cmd == "verify" else cli_decrypt
                 fn(Path(rest[0]), recipient, get_password("recipient"))
-        else:
+        elif not args or Path(args[0]).is_file():
             demo(args[0] if args else None)
+        else:
+            sys.exit(f"Unknown command or file: {args[0]}\n{USAGE}")
     except (ValueError, OSError, struct.error) as e:
         sys.exit(f"Error: {e}")
 

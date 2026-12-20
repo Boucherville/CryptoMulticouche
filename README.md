@@ -195,7 +195,10 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
   **et** repart d'une nouvelle racine de ratchet (le vol d'une clé d'époque permet de
   dériver toutes les suivantes). La nouvelle racine voyage chiffrée par un mot de passe
   de transfert (`AFKM_TRANSFER_PASSWORD`) à communiquer par **un autre canal**.
-  `accept-revocation` l'applique ; les époques repartent à 0, les fichiers de l'ancienne
+  Un compteur de génération (côté émetteur et destinataire) empêche de rejouer un
+  ancien certificat, et le certificat s'applique quelle que soit la clé de signature
+  approuvée à ce moment (un voleur qui a fait pivoter le destinataire vers sa propre
+  clé ne bloque donc pas la révocation). `accept-revocation` l'applique ; les époques repartent à 0, les fichiers de l'ancienne
   chaîne ne sont plus acceptés (déchiffrer d'abord ce qui est en transit). La clé de
   révocation elle-même peut être changée de façon planifiée (`rotate-revocation` /
   `accept-revocation-rotation`, l'ancienne signe la nouvelle, avec des étiquettes
