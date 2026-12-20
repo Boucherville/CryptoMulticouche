@@ -1015,3 +1015,110 @@ def test_recipient_state_rejects_bad_generation() -> None:
     d = {"next": 0, "key": "00" * 32, "skipped": {}, "generation": -1}
     with pytest.raises(ValueError):
         RecipientState.from_dict(d)
+
+
+def test_encrypt_refuses_to_overwrite_and_keeps_epoch(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    snd, _, encs, _ = _cli_setup(tmp_path, 1)
+    before = (snd / "state.json").read_bytes()
+    with pytest.raises(SystemExit, match="already exists"):
+        main.main(["encrypt", str(tmp_path / "f0.txt"), str(snd)])
+    assert (snd / "state.json").read_bytes() == before  # no epoch consumed
+    assert encs[0].exists()
+
+
+def test_existing_certificate_is_never_overwritten_or_deleted(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+    revdir = tmp_path / "revocation"
+    for cmd, args in (
+        ("rotate-key", [str(snd)]),
+        ("revoke", [str(snd), str(revdir)]),
+        ("rotate-revocation", [str(revdir)]),
+    ):
+        out = tmp_path / f"{cmd}.out"
+        out.write_bytes(b"keep me")
+        with pytest.raises(SystemExit, match="already exists"):
+            main.main([cmd, *args, str(out)])
+        assert out.read_bytes() == b"keep me"
+
+
+def test_revoke_with_same_directory_for_both(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+    (snd / "revocation.json").write_bytes((tmp_path / "revocation" / "revocation.json").read_bytes())
+    main.main(["revoke", str(snd), str(snd), str(tmp_path / "c")])  # one lock, not two
+    assert (tmp_path / "c").exists()
+
+
+def test_init_rolls_back_on_failure(tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    import keystore
+    import main
+
+    real = keystore.write_atomic
+    calls: list[Path] = []
+
+    def flaky(path: Path, data: bytes) -> None:
+        calls.append(path)
+        if path.name == "revocation.json":
+            raise OSError("disk full")
+        real(path, data)
+
+    monkeypatch.setattr(main, "write_atomic", flaky)
+    monkeypatch.setattr(keystore, "write_atomic", flaky)
+    args = ["init", str(tmp_path / "s"), str(tmp_path / "r"), str(tmp_path / "rev")]
+    with pytest.raises(SystemExit, match="disk full"):
+        main.main(args)
+    assert not list(tmp_path.glob("*/*.json"))
+    monkeypatch.setattr(main, "write_atomic", real)
+    main.main(args)  # a retry now works
+
+
+def test_no_password_available_gives_clean_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import getpass
+
+    import main
+
+    monkeypatch.delenv("AFKM_RECIPIENT_PASSWORD", raising=False)
+
+    def eof(*a: object) -> str:
+        raise EOFError
+
+    monkeypatch.setattr(getpass, "getpass", eof)
+    with pytest.raises(SystemExit, match="no password"):
+        main.main(["verify", str(tmp_path / "x.afkm"), str(tmp_path)])
+
+
+def test_corrupt_state_is_not_reported_as_old_version(tmp_path: Path, fast_scrypt: None) -> None:
+    import json
+
+    import keystore
+    import main
+
+    _, rcp, _, _ = _cli_setup(tmp_path, 0)
+    d = json.loads(keystore.unseal((rcp / "recipient.json").read_bytes(), "recipient-pw"))
+    d["revocation_pub"] = "zz"
+    (rcp / "recipient.json").write_bytes(keystore.seal(json.dumps(d).encode(), "recipient-pw"))
+    with pytest.raises(SystemExit, match="invalid"):
+        main.main(["verify", str(tmp_path / "x.afkm"), str(rcp)])
+    del d["sender_pub"]
+    (rcp / "recipient.json").write_bytes(keystore.seal(json.dumps(d).encode(), "recipient-pw"))
+    with pytest.raises(SystemExit, match="older version"):
+        main.main(["verify", str(tmp_path / "x.afkm"), str(rcp)])
+
+
+def test_accept_revocation_warns_on_different_revoked_key(
+    tmp_path: Path, fast_scrypt: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import main
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 0)
+    c1, c2 = tmp_path / "c1", tmp_path / "c2"
+    main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(c1)])
+    main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(c2)])  # revokes K1, not K0
+    capsys.readouterr()
+    main.main(["accept-revocation", str(c2), str(rcp)])
+    assert "WARNING" in capsys.readouterr().out

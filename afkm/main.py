@@ -17,6 +17,7 @@
     main.py rotate-revocation [REVOCATION_DIR] [OUT]   new revocation key, vouched for by the old one
     main.py accept-revocation-rotation FILE [RECIPIENT_DIR]   trust the new revocation key
 """
+import contextlib
 import getpass
 import hashlib
 import json
@@ -49,6 +50,12 @@ RECIPIENT_DIR = ROOT / "keys" / "recipient"
 
 
 OLD_KEYS = "Key files from an older version: recreate them with 'init'"
+CORRUPT = "Key file content is invalid (corrupted?): restore it from a backup"
+
+
+def _refuse_existing(path: Path) -> None:
+    if path.exists():
+        raise FileExistsError(f"{path} already exists: hand it over or delete it first")
 
 
 def _private_raw(sk: Ed25519PrivateKey) -> bytes:
@@ -151,8 +158,10 @@ def _load_sender(sender_dir: Path, password: str) -> tuple[RatchetState, Ed25519
     try:
         state = RatchetState(int(d["epoch"]), bytes.fromhex(d["key"]), int(d.get("generation", 0)))
         signer = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(d["signing_key"]))
-    except (KeyError, ValueError, TypeError) as e:
+    except KeyError as e:
         raise ValueError(OLD_KEYS) from e
+    except (ValueError, TypeError) as e:
+        raise ValueError(CORRUPT) from e
     return state, signer
 
 
@@ -178,8 +187,10 @@ def _load_recipient_full(
         pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(d["sender_pub"]))
         rev = d.get("revocation_pub")
         rev_pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(rev)) if rev else None
-    except (KeyError, ValueError, TypeError) as e:
+    except KeyError as e:
         raise ValueError(OLD_KEYS) from e
+    except (ValueError, TypeError) as e:
+        raise ValueError(CORRUPT) from e
     return state, pub, rev_pub
 
 
@@ -213,9 +224,15 @@ def cli_init(
         d.mkdir(parents=True, exist_ok=True)
     root = generate_root_key()
     signer, rev = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
-    _save_recipient(recipient_dir, RecipientState.new(root), signer.public_key(), recipient_pw, rev.public_key())
-    _save_sender(sender_dir, RatchetState.new(root), signer, sender_pw)
-    write_atomic(revocation_dir / "revocation.json", seal(_private_raw(rev), revocation_pw))
+    written = [recipient_dir / "recipient.json", sender_dir / "state.json", revocation_dir / "revocation.json"]
+    try:  # all or nothing: a half-initialised set would block every later 'init'
+        _save_recipient(recipient_dir, RecipientState.new(root), signer.public_key(), recipient_pw, rev.public_key())
+        _save_sender(sender_dir, RatchetState.new(root), signer, sender_pw)
+        write_atomic(written[2], seal(_private_raw(rev), revocation_pw))
+    except BaseException:
+        for f in written:
+            f.unlink(missing_ok=True)
+        raise
     print(f"Sender state: {sender_dir / 'state.json'}")
     print(f"Recipient state: {recipient_dir / 'recipient.json'}")
     print(f"Revocation key: {revocation_dir / 'revocation.json'}  <- move it OFFLINE")
@@ -228,10 +245,11 @@ def _tmp(path: Path) -> Path:
 
 
 def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
+    out = src.with_name(src.name + ".afkm")
     with dir_lock(sender_dir):  # load -> advance -> save must not interleave
+        _refuse_existing(out)  # before an epoch is consumed
         state, signer = _load_sender(sender_dir, password)
         epoch, key = state.epoch, state.key
-        out = src.with_name(src.name + ".afkm")
         size = src.stat().st_size
         state.advance()
         # Persist the advanced state first: a crash can skip an epoch (harmless)
@@ -257,6 +275,7 @@ def cli_rotate_key(sender_dir: Path, out: Path, password: str) -> Path:
     """Replace the signing key. The rotation file is written BEFORE the state: if we
     crash in between, the old key is still in place and nothing was handed out."""
     with dir_lock(sender_dir):
+        _refuse_existing(out)
         state, old = _load_sender(sender_dir, password)
         new = Ed25519PrivateKey.generate()
         write_atomic(out, rotation.make(old, new.public_key()))
@@ -283,7 +302,11 @@ def cli_accept_rotation(src: Path, recipient_dir: Path, password: str) -> None:
 def cli_revoke(sender_dir: Path, revocation_dir: Path, out: Path, sender_pw: str, revocation_pw: str, transfer_pw: str) -> Path:
     """Compromise recovery. Needs the OFFLINE revocation key. Writes the certificate
     BEFORE replacing the sender state, so a crash leaves the old state usable."""
-    with dir_lock(revocation_dir), dir_lock(sender_dir):
+    with contextlib.ExitStack() as locks:
+        locks.enter_context(dir_lock(revocation_dir))
+        if sender_dir.resolve() != revocation_dir.resolve():  # one lock per distinct directory
+            locks.enter_context(dir_lock(sender_dir))
+        _refuse_existing(out)
         rev = Ed25519PrivateKey.from_private_bytes(
             unseal((revocation_dir / "revocation.json").read_bytes(), revocation_pw)
         )
@@ -308,10 +331,16 @@ def cli_accept_revocation(src: Path, recipient_dir: Path, password: str, transfe
         old_state, pub, rev = _load_recipient_full(recipient_dir, password)
         if rev is None:
             raise ValueError("No revocation key in these key files (created before 0.5.0): recreate them with 'init'")
-        new, root, gen = revocation.open_cert(src.read_bytes(), rev, old_state.generation, transfer_pw)
+        new, root, gen, revoked = revocation.open_cert(src.read_bytes(), rev, old_state.generation, transfer_pw)
         # Old skipped keys belong to the revoked chain: dropped on purpose.
         _save_recipient(recipient_dir, RecipientState.new(root, gen), new, password, rev)
     print(f"Trusted sender key: {_fingerprint(pub)} -> {_fingerprint(new)} (ratchet restarted at epoch 0)")
+    if revoked != _public_raw(pub):
+        print(
+            "WARNING: this certificate revokes a different key than the one you trusted "
+            f"({revoked.hex()[:32]}). Fine if an attacker had rotated you to his key; otherwise "
+            "a newer certificate may exist: check the fingerprints with the sender."
+        )
     print(
         f"Dropped {len(old_state.skipped)} key(s) of the old chain: files from it that were not "
         "decrypted yet can no longer be opened."
@@ -321,6 +350,7 @@ def cli_accept_revocation(src: Path, recipient_dir: Path, password: str, transfe
 def cli_rotate_revocation(revocation_dir: Path, out: Path, password: str) -> Path:
     """Planned rotation of the offline key. Certificate first, then the key file."""
     with dir_lock(revocation_dir):
+        _refuse_existing(out)
         old = Ed25519PrivateKey.from_private_bytes(
             unseal((revocation_dir / "revocation.json").read_bytes(), password)
         )
@@ -474,6 +504,10 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(f"Unknown command or file: {args[0]}\n{USAGE}")
     except (ValueError, OSError, struct.error) as e:
         sys.exit(f"Error: {e}")
+    except EOFError:
+        sys.exit("Error: no password available (set AFKM_<ROLE>_PASSWORD or run interactively)")
+    except KeyboardInterrupt:
+        sys.exit("Interrupted")
 
 
 if __name__ == "__main__":

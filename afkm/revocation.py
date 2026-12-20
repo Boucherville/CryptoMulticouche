@@ -52,8 +52,8 @@ def make(
 
 def open_cert(
     blob: bytes, rev_pub: Ed25519PublicKey, last_generation: int, transfer_password: str
-) -> tuple[Ed25519PublicKey, bytes, int]:
-    """Return (new public key, new root, generation) or raise ValueError."""
+) -> tuple[Ed25519PublicKey, bytes, int, bytes]:
+    """Return (new public key, new root, generation, raw revoked key) or raise ValueError."""
     head = len(MAGIC) + 64 + 8
     if len(blob) < head + SIG_LEN or not blob.startswith(MAGIC):
         raise ValueError("Not an AFKM revocation certificate")
@@ -71,4 +71,4 @@ def open_cert(
     root = unseal(body[head:], transfer_password)
     if len(root) != 32:
         raise ValueError("Malformed revocation certificate")
-    return Ed25519PublicKey.from_public_bytes(new_raw), root, gen
+    return Ed25519PublicKey.from_public_bytes(new_raw), root, gen, body[8:40]

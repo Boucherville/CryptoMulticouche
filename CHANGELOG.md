@@ -3,6 +3,20 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [0.7.1] - 2026-12-20
+
+Correctifs issus d'une revue de code. Aucun changement de format.
+
+### Corrigé
+
+- `write_atomic` synchronise aussi le dossier parent (POSIX) : une coupure de courant ne peut plus ramener l'état de l'émetteur à une époque déjà utilisée.
+- `init` est tout ou rien : si une écriture échoue, les fichiers déjà créés sont supprimés et `init` peut être relancé.
+- `encrypt` refuse d'écraser un `.afkm` existant (avant de consommer une époque) ; `rotate-key`, `revoke` et `rotate-revocation` refusent d'écraser un fichier de sortie existant, et ne le suppriment donc plus en cas d'échec.
+- `revoke` avec le même dossier pour l'émetteur et la révocation ne se bloque plus lui-même.
+- `accept-revocation` avertit quand le certificat révoque une autre clé que celle approuvée.
+- Entrée standard fermée (`EOFError`) ou Ctrl-C : message propre au lieu d'une trace.
+- Un fichier de clés corrompu n'est plus présenté comme « version plus ancienne ».
+
 ## [0.7.0] - 2026-12-20
 
 > **Rupture de compatibilité (révocation uniquement)** : les certificats de révocation des 0.5.0 et 0.6.0 (`AFKMV1`) ne sont plus acceptés ; en refaire avec `revoke`. Formats `.afkm` et fichiers de clés lisibles tels quels.
