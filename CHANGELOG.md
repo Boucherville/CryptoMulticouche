@@ -3,6 +3,17 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [Non publié]
+
+### Ajouté
+
+- Révocation : `init` crée une clé de révocation indépendante (`keys/revocation/`, à garder hors ligne) dont le destinataire garde la clé publique. `revoke` émet un certificat signé par elle qui remplace la clé de signature et la racine du ratchet ; la nouvelle racine est chiffrée par un mot de passe de transfert. `accept-revocation` l'applique côté destinataire (les époques repartent à 0, rejeu refusé).
+- `init` accepte un troisième argument `[DOSSIER_REVOCATION]` et demande un troisième mot de passe.
+
+### Compatibilité
+
+- Formats `.afkm` et fichiers de clés existants inchangés ; les clés créées avant cette version n'ont pas de clé de révocation (`init` à refaire pour en bénéficier).
+
 ## [0.4.0] - 2026-12-20
 
 ### Ajouté

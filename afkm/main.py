@@ -1,7 +1,7 @@
 """AFKM-256 CLI.
 
     main.py [FILE]                 demo: two files, two epochs, in memory
-    main.py init [SENDER_DIR] [RECIPIENT_DIR]   state.json (+ Ed25519 signing key) -> sender,
+    main.py init [SENDER_DIR] [RECIPIENT_DIR] [REVOCATION_DIR]   state.json (+ Ed25519 signing key) -> sender,
                                                 recipient.json (+ sender public key) -> recipient
                                                 (both password-protected; prompt, or
                                                 AFKM_SENDER_PASSWORD / AFKM_RECIPIENT_PASSWORD)
@@ -11,6 +11,9 @@
     main.py rotate-key [SENDER_DIR] [OUT]       new signing key; OUT (default SENDER_DIR/rotation.afkmrot)
                                                 is signed by the old key, to hand to the recipient
     main.py accept-rotation FILE [RECIPIENT_DIR]   trust the new key if the old one vouches for it
+    main.py revoke [SENDER_DIR] [REVOCATION_DIR] [OUT]   compromise: new signing key AND new root, certificate
+                                                signed by the OFFLINE revocation key (REVOCATION_DIR)
+    main.py accept-revocation FILE [RECIPIENT_DIR]   apply it (asks the transfer password)
 """
 import getpass
 import hashlib
@@ -20,6 +23,7 @@ import struct
 import sys
 from pathlib import Path
 
+import revocation
 import rotation
 from container import decrypt_stream, pack, unpack, verify_stream, write_stream
 from crypto import decrypt_data, encrypt_data, generate_root_key
@@ -145,38 +149,71 @@ def _load_sender(sender_dir: Path, password: str) -> tuple[RatchetState, Ed25519
     return state, signer
 
 
-def _save_recipient(recipient_dir: Path, state: RecipientState, sender_pub: Ed25519PublicKey, password: str) -> None:
-    payload = json.dumps({**state.to_dict(), "sender_pub": _public_raw(sender_pub).hex()}).encode()
-    write_atomic(recipient_dir / "recipient.json", seal(payload, password))
+def _save_recipient(
+    recipient_dir: Path,
+    state: RecipientState,
+    sender_pub: Ed25519PublicKey,
+    password: str,
+    revocation_pub: Ed25519PublicKey | None = None,
+) -> None:
+    d: dict[str, object] = {**state.to_dict(), "sender_pub": _public_raw(sender_pub).hex()}
+    if revocation_pub is not None:
+        d["revocation_pub"] = _public_raw(revocation_pub).hex()
+    write_atomic(recipient_dir / "recipient.json", seal(json.dumps(d).encode(), password))
 
 
-def _load_recipient(recipient_dir: Path, password: str) -> tuple[RecipientState, Ed25519PublicKey]:
+def _load_recipient_full(
+    recipient_dir: Path, password: str
+) -> tuple[RecipientState, Ed25519PublicKey, Ed25519PublicKey | None]:
     d = json.loads(unseal((recipient_dir / "recipient.json").read_bytes(), password))
     state = RecipientState.from_dict(d)
     try:
         pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(d["sender_pub"]))
+        rev = d.get("revocation_pub")
+        rev_pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(rev)) if rev else None
     except (KeyError, ValueError, TypeError) as e:
         raise ValueError(OLD_KEYS) from e
+    return state, pub, rev_pub
+
+
+def _load_recipient(recipient_dir: Path, password: str) -> tuple[RecipientState, Ed25519PublicKey]:
+    state, pub, _ = _load_recipient_full(recipient_dir, password)
     return state, pub
 
 
-def cli_init(sender_dir: Path, recipient_dir: Path, sender_pw: str, recipient_pw: str) -> None:
-    """Generate root0 (the key of epoch 0) and the sender's Ed25519 key pair.
+def cli_init(
+    sender_dir: Path,
+    recipient_dir: Path,
+    sender_pw: str,
+    recipient_pw: str,
+    revocation_dir: Path,
+    revocation_pw: str,
+) -> None:
+    """Generate root0 (the key of epoch 0), the sender's Ed25519 key pair and an
+    independent revocation key pair.
 
     Each side keeps only its own state: the sender the ratchet and the signing key,
-    the recipient the ratchet and the sender's PUBLIC key (the trust anchor).
+    the recipient the ratchet and the PUBLIC keys it trusts (signing, revocation).
+    The revocation private key goes in its own directory: move it OFFLINE.
     """
-    if (sender_dir / "state.json").exists() or (recipient_dir / "recipient.json").exists():
+    if (
+        (sender_dir / "state.json").exists()
+        or (recipient_dir / "recipient.json").exists()
+        or (revocation_dir / "revocation.json").exists()
+    ):
         raise FileExistsError("Keys already initialised; refusing to overwrite")
-    sender_dir.mkdir(parents=True, exist_ok=True)
-    recipient_dir.mkdir(parents=True, exist_ok=True)
+    for d in (sender_dir, recipient_dir, revocation_dir):
+        d.mkdir(parents=True, exist_ok=True)
     root = generate_root_key()
-    signer = Ed25519PrivateKey.generate()
-    _save_recipient(recipient_dir, RecipientState.new(root), signer.public_key(), recipient_pw)
+    signer, rev = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    _save_recipient(recipient_dir, RecipientState.new(root), signer.public_key(), recipient_pw, rev.public_key())
     _save_sender(sender_dir, RatchetState.new(root), signer, sender_pw)
+    write_atomic(revocation_dir / "revocation.json", seal(_private_raw(rev), revocation_pw))
     print(f"Sender state: {sender_dir / 'state.json'}")
     print(f"Recipient state: {recipient_dir / 'recipient.json'}")
+    print(f"Revocation key: {revocation_dir / 'revocation.json'}  <- move it OFFLINE")
     print(f"Sender public key fingerprint: {_fingerprint(signer.public_key())}")
+    print(f"Revocation public key fingerprint: {_fingerprint(rev.public_key())}")
 
 
 def _tmp(path: Path) -> Path:
@@ -226,10 +263,39 @@ def cli_rotate_key(sender_dir: Path, out: Path, password: str) -> Path:
 
 def cli_accept_rotation(src: Path, recipient_dir: Path, password: str) -> None:
     with dir_lock(recipient_dir):
-        state, pub = _load_recipient(recipient_dir, password)
+        state, pub, rev = _load_recipient_full(recipient_dir, password)
         new = rotation.verify(src.read_bytes(), pub)
-        _save_recipient(recipient_dir, state, new, password)
+        _save_recipient(recipient_dir, state, new, password, rev)
     print(f"Trusted sender key: {_fingerprint(pub)} -> {_fingerprint(new)}")
+
+
+def cli_revoke(sender_dir: Path, revocation_dir: Path, out: Path, sender_pw: str, revocation_pw: str, transfer_pw: str) -> Path:
+    """Compromise recovery. Needs the OFFLINE revocation key. Writes the certificate
+    BEFORE replacing the sender state, so a crash leaves the old state usable."""
+    rev = Ed25519PrivateKey.from_private_bytes(
+        unseal((revocation_dir / "revocation.json").read_bytes(), revocation_pw)
+    )
+    with dir_lock(sender_dir):
+        _, old = _load_sender(sender_dir, sender_pw)
+        new, root = Ed25519PrivateKey.generate(), generate_root_key()
+        write_atomic(out, revocation.make(rev, old.public_key(), new.public_key(), root, transfer_pw))
+        _save_sender(sender_dir, RatchetState.new(root), new, sender_pw)
+    print(f"Revocation certificate: {out}")
+    print(f"Revoked key fingerprint: {_fingerprint(old.public_key())}")
+    print(f"New sender key fingerprint: {_fingerprint(new.public_key())}")
+    print("Epochs restart at 0. Send the certificate, and the transfer password by ANOTHER channel.")
+    return out
+
+
+def cli_accept_revocation(src: Path, recipient_dir: Path, password: str, transfer_pw: str) -> None:
+    with dir_lock(recipient_dir):
+        _, pub, rev = _load_recipient_full(recipient_dir, password)
+        if rev is None:
+            raise ValueError("No revocation key in these key files (created before 0.5.0): recreate them with 'init'")
+        new, root = revocation.open_cert(src.read_bytes(), rev, pub, transfer_pw)
+        # Old skipped keys belong to the revoked chain: dropped on purpose.
+        _save_recipient(recipient_dir, RecipientState.new(root), new, password, rev)
+    print(f"Trusted sender key: {_fingerprint(pub)} -> {_fingerprint(new)} (ratchet restarted at epoch 0)")
 
 
 def cli_verify(src: Path, recipient_dir: Path, password: str) -> None:
@@ -253,7 +319,7 @@ def cli_decrypt(src: Path, recipient_dir: Path, password: str) -> Path:
 
 
 def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
-    state, pub = _load_recipient(recipient_dir, password)
+    state, pub, rev = _load_recipient_full(recipient_dir, password)
     out = src.with_suffix(".dec") if src.suffix == ".afkm" else src.with_name(src.name + ".dec")
     tmp = _tmp(out)
     used: list[int] = []
@@ -267,7 +333,7 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
         with src.open("rb") as fin, tmp.open("wb") as fout:
             decrypt_stream(fin, fout, pub, key_for)
         state.consume(used[0])
-        _save_recipient(recipient_dir, state, pub, password)
+        _save_recipient(recipient_dir, state, pub, password, rev)
         keep_tmp = True  # the key is gone now: never delete the only copy of the plaintext
         os.replace(tmp, out)
         keep_tmp = False
@@ -280,7 +346,9 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
     return out
 
 
-USAGE = """usage: main.py init [SENDER_DIR] [RECIPIENT_DIR]
+USAGE = """usage: main.py init [SENDER_DIR] [RECIPIENT_DIR] [REVOCATION_DIR]
+       main.py revoke [SENDER_DIR] [REVOCATION_DIR] [OUT]
+       main.py accept-revocation FILE [RECIPIENT_DIR]
        main.py rotate-key [SENDER_DIR] [OUT]
        main.py accept-rotation FILE [RECIPIENT_DIR]
        main.py encrypt FILE [SENDER_DIR]
@@ -296,7 +364,27 @@ def main(argv: list[str] | None = None) -> None:
         if cmd == "init":
             sender = Path(rest[0]) if rest else SENDER_DIR
             recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
-            cli_init(sender, recipient, get_password("sender", True), get_password("recipient", True))
+            revdir = Path(rest[2]) if len(rest) > 2 else sender.parent / "revocation"
+            cli_init(
+                sender,
+                recipient,
+                get_password("sender", True),
+                get_password("recipient", True),
+                revdir,
+                get_password("revocation", True),
+            )
+        elif cmd == "revoke":
+            sender = Path(rest[0]) if rest else SENDER_DIR
+            revdir = Path(rest[1]) if len(rest) > 1 else sender.parent / "revocation"
+            out = Path(rest[2]) if len(rest) > 2 else revdir / "revocation.afkmrev"
+            cli_revoke(
+                sender, revdir, out, get_password("sender"), get_password("revocation"), get_password("transfer", True)
+            )
+        elif cmd == "accept-revocation":
+            if not rest:
+                sys.exit(USAGE)
+            recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
+            cli_accept_revocation(Path(rest[0]), recipient, get_password("recipient"), get_password("transfer"))
         elif cmd == "rotate-key":
             sender = Path(rest[0]) if rest else SENDER_DIR
             out = Path(rest[1]) if len(rest) > 1 else sender / "rotation.afkmrot"

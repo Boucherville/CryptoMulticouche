@@ -44,6 +44,8 @@ python afkm\main.py verify data\sample.txt.afkm    # signature + Merkle seulemen
 python afkm\main.py decrypt data\sample.txt.afkm   # écrit data\sample.txt.dec (UNE SEULE fois par fichier)
 python afkm\main.py rotate-key                      # nouvelle clé de signature + keys\sender\rotation.afkmrot
 python afkm\main.py accept-rotation rotation.afkmrot   # côté destinataire : fait confiance à la nouvelle clé
+python afkm\main.py revoke                          # compromission : certificat signé par la clé de révocation (hors ligne)
+python afkm\main.py accept-revocation keys\revocation\revocation.afkmrev   # côté destinataire
 ```
 
 **Mots de passe** : `state.json` et `recipient.json` sont chiffrés (scrypt, N=2^17,
@@ -182,8 +184,19 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
   clé qu'il connaît déjà. Après acceptation, les fichiers signés par l'ancienne clé sont
   refusés : déchiffrer ce qui est en transit avant d'accepter. Ce n'est **pas** une
   révocation : qui vole le dossier de l'émetteur peut signer de nouveaux fichiers, et
-  même une rotation vers sa propre clé. En cas de vol, refaire `init` et comparer la
-  nouvelle empreinte par un canal sûr.
+  même une rotation vers sa propre clé.
+- **Révocation** : `init` crée aussi une clé de révocation indépendante, dans
+  `keys/revocation/` (mot de passe propre, `AFKM_REVOCATION_PASSWORD`). **Il faut la
+  déplacer hors ligne** (clé USB, coffre) : si elle reste à côté de `state.json`, un
+  voleur du dossier peut la détourner. Le destinataire n'en garde que la clé publique.
+  `revoke` produit un certificat signé par cette clé qui remplace la clé de signature
+  **et** repart d'une nouvelle racine de ratchet (le vol d'une clé d'époque permet de
+  dériver toutes les suivantes). La nouvelle racine voyage chiffrée par un mot de passe
+  de transfert (`AFKM_TRANSFER_PASSWORD`) à communiquer par **un autre canal**.
+  `accept-revocation` l'applique ; les époques repartent à 0, les fichiers de l'ancienne
+  chaîne ne sont plus acceptés (déchiffrer d'abord ce qui est en transit). Si la clé de
+  révocation elle-même est volée ou perdue, il n'y a pas de recours : refaire `init`.
+  Les clés créées avant la 0.5.0 n'ont pas de clé de révocation (recréer avec `init`).
 - La sécurité réelle repose sur AES-256-GCM, HKDF-SHA256 et le générateur
   aléatoire du système. L'architecture de dérivation et de ratchet relève
   de la recherche, pas d'une preuve de sécurité.
@@ -191,7 +204,7 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
 ## Pistes pour la v2
 
 ML-KEM-1024, BLAKE3, compression, multi-threading,
-révocation de la clé de signature, clés publiques à usage unique.
+rotation de la clé de révocation, clés publiques à usage unique.
 
 ## Licence
 

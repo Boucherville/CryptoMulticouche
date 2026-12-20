@@ -145,6 +145,8 @@ def fast_scrypt(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(keystore, "SCRYPT_N", 2**10)
     monkeypatch.setenv("AFKM_SENDER_PASSWORD", "sender-pw")
     monkeypatch.setenv("AFKM_RECIPIENT_PASSWORD", "recipient-pw")
+    monkeypatch.setenv("AFKM_REVOCATION_PASSWORD", "revocation-pw")
+    monkeypatch.setenv("AFKM_TRANSFER_PASSWORD", "transfer-pw")
 
 
 def test_keystore_roundtrip_and_failures(fast_scrypt: None) -> None:
@@ -768,3 +770,96 @@ def test_rotate_key_failure_keeps_old_key(tmp_path: Path, fast_scrypt: None) -> 
     with pytest.raises(SystemExit):
         main.main(["rotate-key", str(snd), str(tmp_path / "nodir" / "rot")])
     assert (snd / "state.json").read_bytes() == before
+
+
+def test_revocation_flow(tmp_path: Path, fast_scrypt: None) -> None:
+    import shutil
+
+    import main
+
+    snd, rcp, encs, _ = _cli_setup(tmp_path, 2)
+    stolen = tmp_path / "stolen"
+    shutil.copytree(snd, stolen)  # the attacker's copy of the sender directory
+    cert = tmp_path / "cert.afkmrev"
+    main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(cert)])
+    # The thief cannot revoke: the revocation key is not in the sender directory.
+    assert not (snd / "revocation.json").exists()
+    main.main(["decrypt", str(encs[0]), str(rcp)])  # in-transit file, decrypted before applying
+    main.main(["accept-revocation", str(cert), str(rcp)])
+    # The attacker signs with the stolen key: refused.
+    f = tmp_path / "evil.txt"
+    f.write_bytes(b"forged")
+    main.main(["encrypt", str(f), str(stolen)])
+    with pytest.raises(SystemExit, match="Signature"):
+        main.main(["decrypt", str(tmp_path / "evil.txt.afkm"), str(rcp)])
+    # Old legit files (old chain, old key) are refused too; the new chain works from epoch 0.
+    with pytest.raises(SystemExit, match="Signature"):
+        main.main(["decrypt", str(encs[1]), str(rcp)])
+    g = tmp_path / "good.txt"
+    g.write_bytes(b"after revocation")
+    main.main(["encrypt", str(g), str(snd)])
+    main.main(["decrypt", str(tmp_path / "good.txt.afkm"), str(rcp)])
+    assert (tmp_path / "good.txt.dec").read_bytes() == b"after revocation"
+    # The certificate cannot be replayed.
+    with pytest.raises(SystemExit, match="already applied"):
+        main.main(["accept-revocation", str(cert), str(rcp)])
+
+
+def test_revocation_rejects_bad_inputs(tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    import main
+    import revocation
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 0)
+    cert = tmp_path / "cert"
+    main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(cert)])
+    blob = cert.read_bytes()
+    before = (rcp / "recipient.json").read_bytes()
+    monkeypatch.setenv("AFKM_TRANSFER_PASSWORD", "wrong")
+    with pytest.raises(SystemExit, match="[Ww]rong password"):
+        main.main(["accept-revocation", str(cert), str(rcp)])
+    monkeypatch.setenv("AFKM_TRANSFER_PASSWORD", "transfer-pw")
+    forged = rcp.parent / "forged"
+    forged.write_bytes(blob[:-1] + bytes([blob[-1] ^ 1]))
+    with pytest.raises(SystemExit, match="revocation key"):
+        main.main(["accept-revocation", str(forged), str(rcp)])
+    junk = rcp.parent / "junk"
+    junk.write_bytes(b"junk")
+    with pytest.raises(SystemExit, match="Not an AFKM"):
+        main.main(["accept-revocation", str(junk), str(rcp)])
+    # A certificate made with another revocation key is refused.
+    other = Ed25519PrivateKey.generate()
+    _, cur = main._load_recipient(rcp, "recipient-pw")
+    new = Ed25519PrivateKey.generate().public_key()
+    forged.write_bytes(revocation.make(other, cur, new, os.urandom(32), "transfer-pw"))
+    with pytest.raises(SystemExit, match="revocation key"):
+        main.main(["accept-revocation", str(forged), str(rcp)])
+    assert (rcp / "recipient.json").read_bytes() == before
+    with pytest.raises(SystemExit, match="usage"):
+        main.main(["accept-revocation"])
+
+
+def test_decrypt_and_rotation_keep_revocation_key(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 1)
+    rot = tmp_path / "rot"
+    main.main(["rotate-key", str(snd), str(rot)])
+    main.main(["accept-rotation", str(rot), str(rcp)])
+    _, _, rev = main._load_recipient_full(rcp, "recipient-pw")
+    assert rev is not None
+    # revocation still works after a rotation
+    cert = tmp_path / "cert"
+    main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(cert)])
+    main.main(["accept-revocation", str(cert), str(rcp)])
+
+
+def test_revocation_unavailable_on_old_key_files(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 0)
+    st, pub, _ = main._load_recipient_full(rcp, "recipient-pw")
+    main._save_recipient(rcp, st, pub, "recipient-pw")  # no revocation key, like 0.4.0 files
+    cert = tmp_path / "cert"
+    main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(cert)])
+    with pytest.raises(SystemExit, match="No revocation key"):
+        main.main(["accept-revocation", str(cert), str(rcp)])

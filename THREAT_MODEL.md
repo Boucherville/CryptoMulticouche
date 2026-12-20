@@ -31,7 +31,7 @@
   des époques futures et peut en dériver de nouvelles.
 - **Ancre de confiance de la clé publique** : la signature ne vaut que si la clé
   publique de `recipient.json` est la bonne. Comparer l'empreinte affichée par `init`
-  si les dossiers voyagent séparément. Rotation planifiée possible (`rotate-key`) ; pas de révocation.
+  si les dossiers voyagent séparément. Rotation planifiée (`rotate-key`) et révocation par clé hors ligne (`revoke`).
 - **Vol du dossier de l'émetteur** : il contient la clé de signature et la clé
   d'époque courante ; l'attaquant peut signer et chiffrer de nouveaux fichiers
   (pas lire les anciens).
@@ -60,7 +60,8 @@
 4. ~~Ratchet côté destinataire~~ (fait : clé détruite après usage, clés sautées
    conservées, rejeu refusé).
 5. ~~Signer l'origine~~ (fait : Ed25519, vérifiée avant tout déchiffrement).
-   Rotation planifiée faite (l'ancienne clé signe la nouvelle). Reste : révocation après vol de clé.
+   Rotation planifiée faite (l'ancienne clé signe la nouvelle). Révocation faite : clé indépendante hors ligne, nouvelle clé de signature et nouvelle racine.
+   Reste : vol ou perte de la clé de révocation elle-même (aucun recours, refaire `init`).
 6. Audit cryptographique indépendant.
 
 En attendant, pour protéger de vraies données, préférer un outil éprouvé
