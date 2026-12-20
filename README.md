@@ -46,6 +46,8 @@ python afkm\main.py rotate-key                      # nouvelle clé de signature
 python afkm\main.py accept-rotation rotation.afkmrot   # côté destinataire : fait confiance à la nouvelle clé
 python afkm\main.py revoke                          # compromission : certificat signé par la clé de révocation (hors ligne)
 python afkm\main.py accept-revocation keys\revocation\revocation.afkmrev   # côté destinataire
+python afkm\main.py rotate-revocation               # change la clé de révocation (l'ancienne signe la nouvelle)
+python afkm\main.py accept-revocation-rotation keys\revocation\revocation-rotation.afkmrot   # côté destinataire
 ```
 
 **Mots de passe** : `state.json` et `recipient.json` sont chiffrés (scrypt, N=2^17,
@@ -194,8 +196,11 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
   dériver toutes les suivantes). La nouvelle racine voyage chiffrée par un mot de passe
   de transfert (`AFKM_TRANSFER_PASSWORD`) à communiquer par **un autre canal**.
   `accept-revocation` l'applique ; les époques repartent à 0, les fichiers de l'ancienne
-  chaîne ne sont plus acceptés (déchiffrer d'abord ce qui est en transit). Si la clé de
-  révocation elle-même est volée ou perdue, il n'y a pas de recours : refaire `init`.
+  chaîne ne sont plus acceptés (déchiffrer d'abord ce qui est en transit). La clé de
+  révocation elle-même peut être changée de façon planifiée (`rotate-revocation` /
+  `accept-revocation-rotation`, l'ancienne signe la nouvelle, avec des étiquettes
+  distinctes de la rotation de la clé de signature). Si elle est volée ou perdue, il n'y
+  a pas de recours : refaire `init`.
   Les clés créées avant la 0.5.0 n'ont pas de clé de révocation (recréer avec `init`).
 - La sécurité réelle repose sur AES-256-GCM, HKDF-SHA256 et le générateur
   aléatoire du système. L'architecture de dérivation et de ratchet relève
@@ -204,7 +209,7 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
 ## Pistes pour la v2
 
 ML-KEM-1024, BLAKE3, compression, multi-threading,
-rotation de la clé de révocation, clés publiques à usage unique.
+clés publiques à usage unique.
 
 ## Licence
 

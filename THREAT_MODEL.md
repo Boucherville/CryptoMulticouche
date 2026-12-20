@@ -61,7 +61,8 @@
    conservées, rejeu refusé).
 5. ~~Signer l'origine~~ (fait : Ed25519, vérifiée avant tout déchiffrement).
    Rotation planifiée faite (l'ancienne clé signe la nouvelle). Révocation faite : clé indépendante hors ligne, nouvelle clé de signature et nouvelle racine.
-   Reste : vol ou perte de la clé de révocation elle-même (aucun recours, refaire `init`).
+   Rotation planifiée de la clé de révocation faite. Reste : vol ou perte de cette clé
+   (aucun recours, refaire `init`).
 6. Audit cryptographique indépendant.
 
 En attendant, pour protéger de vraies données, préférer un outil éprouvé

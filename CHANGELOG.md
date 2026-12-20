@@ -3,6 +3,12 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [Non publié]
+
+### Ajouté
+
+- Rotation de la clé de révocation : `rotate-revocation` (l'ancienne clé signe la nouvelle) et `accept-revocation-rotation` côté destinataire. Étiquettes distinctes de la rotation de la clé de signature : un fichier ne peut pas être rejoué de l'une à l'autre. Pas un recours en cas de vol de la clé de révocation.
+
 ## [0.5.0] - 2026-12-20
 
 ### Ajouté

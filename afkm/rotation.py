@@ -16,6 +16,10 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 MAGIC = b"AFKMR1\x00\x00"
 DOMAIN = b"AFKM-rotation-v1\x00"
+# The same mechanism rotates the revocation key, under distinct tags so that a
+# signing-key rotation can never be replayed as a revocation-key rotation.
+REV_MAGIC = b"AFKMR2\x00\x00"
+REV_DOMAIN = b"AFKM-revocation-key-rotation-v1\x00"
 SIG_LEN = 64
 SIZE = len(MAGIC) + 32 + SIG_LEN
 
@@ -24,18 +28,20 @@ def _raw(pk: Ed25519PublicKey) -> bytes:
     return pk.public_bytes(Encoding.Raw, PublicFormat.Raw)
 
 
-def make(old: Ed25519PrivateKey, new_pub: Ed25519PublicKey) -> bytes:
+def make(old: Ed25519PrivateKey, new_pub: Ed25519PublicKey, *, revocation: bool = False) -> bytes:
+    magic, domain = (REV_MAGIC, REV_DOMAIN) if revocation else (MAGIC, DOMAIN)
     new_raw = _raw(new_pub)
-    return MAGIC + new_raw + old.sign(DOMAIN + _raw(old.public_key()) + new_raw)
+    return magic + new_raw + old.sign(domain + _raw(old.public_key()) + new_raw)
 
 
-def verify(blob: bytes, trusted: Ed25519PublicKey) -> Ed25519PublicKey:
+def verify(blob: bytes, trusted: Ed25519PublicKey, *, revocation: bool = False) -> Ed25519PublicKey:
     """Return the new public key, or raise ValueError."""
-    if len(blob) != SIZE or not blob.startswith(MAGIC):
+    magic, domain = (REV_MAGIC, REV_DOMAIN) if revocation else (MAGIC, DOMAIN)
+    if len(blob) != SIZE or not blob.startswith(magic):
         raise ValueError("Not an AFKM key-rotation file")
-    new_raw, sig = blob[len(MAGIC) : len(MAGIC) + 32], blob[len(MAGIC) + 32 :]
+    new_raw, sig = blob[len(magic) : len(magic) + 32], blob[len(magic) + 32 :]
     try:
-        trusted.verify(sig, DOMAIN + _raw(trusted) + new_raw)
+        trusted.verify(sig, domain + _raw(trusted) + new_raw)
     except InvalidSignature as e:
-        raise ValueError("Rotation not signed by the currently trusted sender key") from e
+        raise ValueError("Rotation not signed by the currently trusted key") from e
     return Ed25519PublicKey.from_public_bytes(new_raw)

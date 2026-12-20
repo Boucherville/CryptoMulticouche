@@ -14,6 +14,8 @@
     main.py revoke [SENDER_DIR] [REVOCATION_DIR] [OUT]   compromise: new signing key AND new root, certificate
                                                 signed by the OFFLINE revocation key (REVOCATION_DIR)
     main.py accept-revocation FILE [RECIPIENT_DIR]   apply it (asks the transfer password)
+    main.py rotate-revocation [REVOCATION_DIR] [OUT]   new revocation key, vouched for by the old one
+    main.py accept-revocation-rotation FILE [RECIPIENT_DIR]   trust the new revocation key
 """
 import getpass
 import hashlib
@@ -298,6 +300,31 @@ def cli_accept_revocation(src: Path, recipient_dir: Path, password: str, transfe
     print(f"Trusted sender key: {_fingerprint(pub)} -> {_fingerprint(new)} (ratchet restarted at epoch 0)")
 
 
+def cli_rotate_revocation(revocation_dir: Path, out: Path, password: str) -> Path:
+    """Planned rotation of the offline key. Certificate first, then the key file."""
+    with dir_lock(revocation_dir):
+        old = Ed25519PrivateKey.from_private_bytes(
+            unseal((revocation_dir / "revocation.json").read_bytes(), password)
+        )
+        new = Ed25519PrivateKey.generate()
+        write_atomic(out, rotation.make(old, new.public_key(), revocation=True))
+        write_atomic(revocation_dir / "revocation.json", seal(_private_raw(new), password))
+    print(f"Rotation file: {out}")
+    print(f"Old revocation key fingerprint: {_fingerprint(old.public_key())}")
+    print(f"New revocation key fingerprint: {_fingerprint(new.public_key())}")
+    return out
+
+
+def cli_accept_revocation_rotation(src: Path, recipient_dir: Path, password: str) -> None:
+    with dir_lock(recipient_dir):
+        state, pub, rev = _load_recipient_full(recipient_dir, password)
+        if rev is None:
+            raise ValueError("No revocation key in these key files (created before 0.5.0): recreate them with 'init'")
+        new = rotation.verify(src.read_bytes(), rev, revocation=True)
+        _save_recipient(recipient_dir, state, pub, password, new)
+    print(f"Trusted revocation key: {_fingerprint(rev)} -> {_fingerprint(new)}")
+
+
 def cli_verify(src: Path, recipient_dir: Path, password: str) -> None:
     """Signature and Merkle root only: no key is used and no state changes."""
     _, pub = _load_recipient(recipient_dir, password)
@@ -349,6 +376,8 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
 USAGE = """usage: main.py init [SENDER_DIR] [RECIPIENT_DIR] [REVOCATION_DIR]
        main.py revoke [SENDER_DIR] [REVOCATION_DIR] [OUT]
        main.py accept-revocation FILE [RECIPIENT_DIR]
+       main.py rotate-revocation [REVOCATION_DIR] [OUT]
+       main.py accept-revocation-rotation FILE [RECIPIENT_DIR]
        main.py rotate-key [SENDER_DIR] [OUT]
        main.py accept-rotation FILE [RECIPIENT_DIR]
        main.py encrypt FILE [SENDER_DIR]
@@ -380,6 +409,15 @@ def main(argv: list[str] | None = None) -> None:
             cli_revoke(
                 sender, revdir, out, get_password("sender"), get_password("revocation"), get_password("transfer", True)
             )
+        elif cmd == "rotate-revocation":
+            revdir = Path(rest[0]) if rest else SENDER_DIR.parent / "revocation"
+            out = Path(rest[1]) if len(rest) > 1 else revdir / "revocation-rotation.afkmrot"
+            cli_rotate_revocation(revdir, out, get_password("revocation"))
+        elif cmd == "accept-revocation-rotation":
+            if not rest:
+                sys.exit(USAGE)
+            recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
+            cli_accept_revocation_rotation(Path(rest[0]), recipient, get_password("recipient"))
         elif cmd == "accept-revocation":
             if not rest:
                 sys.exit(USAGE)

@@ -863,3 +863,54 @@ def test_revocation_unavailable_on_old_key_files(tmp_path: Path, fast_scrypt: No
     main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(cert)])
     with pytest.raises(SystemExit, match="No revocation key"):
         main.main(["accept-revocation", str(cert), str(rcp)])
+
+
+def test_revocation_key_rotation(tmp_path: Path, fast_scrypt: None) -> None:
+    import keystore
+    import main
+    import revocation
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 1)
+    revdir = tmp_path / "revocation"
+    rot = tmp_path / "rrot"
+    old_key = Ed25519PrivateKey.from_private_bytes(
+        keystore.unseal((revdir / "revocation.json").read_bytes(), "revocation-pw")
+    )
+    _, cur = main._load_recipient(rcp, "recipient-pw")
+    old_cert = tmp_path / "old.afkmrev"  # made with the OLD revocation key
+    old_cert.write_bytes(
+        revocation.make(old_key, cur, Ed25519PrivateKey.generate().public_key(), os.urandom(32), "transfer-pw")
+    )
+    main.main(["init", str(tmp_path / "s2"), str(tmp_path / "r2"), str(tmp_path / "rev2")])
+    main.main(["rotate-revocation", str(revdir), str(rot)])
+    main.main(["accept-revocation-rotation", str(rot), str(rcp)])
+    # a signing-key rotation file cannot be used for the revocation key, nor the reverse
+    srot = tmp_path / "srot"
+    main.main(["rotate-key", str(tmp_path / "s2"), str(srot)])
+    with pytest.raises(SystemExit, match="Not an AFKM"):
+        main.main(["accept-revocation-rotation", str(srot), str(rcp)])
+    with pytest.raises(SystemExit, match="Not an AFKM"):
+        main.main(["accept-rotation", str(rot), str(rcp)])
+    # the rotation cannot be replayed
+    with pytest.raises(SystemExit, match="trusted"):
+        main.main(["accept-revocation-rotation", str(rot), str(rcp)])
+    # a certificate from the old revocation key is now refused; the new key works
+    with pytest.raises(SystemExit, match="revocation key"):
+        main.main(["accept-revocation", str(old_cert), str(rcp)])
+    cert = tmp_path / "new.afkmrev"
+    main.main(["revoke", str(snd), str(revdir), str(cert)])
+    main.main(["accept-revocation", str(cert), str(rcp)])
+
+
+
+def test_rotate_revocation_failure_keeps_old_key(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    _cli_setup(tmp_path, 0)
+    revdir = tmp_path / "revocation"
+    before = (revdir / "revocation.json").read_bytes()
+    with pytest.raises(SystemExit):
+        main.main(["rotate-revocation", str(revdir), str(tmp_path / "nodir" / "x")])
+    assert (revdir / "revocation.json").read_bytes() == before
+    with pytest.raises(SystemExit, match="usage"):
+        main.main(["accept-revocation-rotation"])
