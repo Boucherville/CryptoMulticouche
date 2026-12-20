@@ -3,7 +3,7 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
-## [Non publié]
+## [0.6.0] - 2026-12-20
 
 ### Ajouté
 
