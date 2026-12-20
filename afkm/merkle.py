@@ -15,7 +15,7 @@ def root_from_leaf_hashes(level: list[bytes]) -> bytes:
     if not level:
         return hashlib.sha256(b"").digest()
     while len(level) > 1:
-        if len(level) % 2:
+        if len(level) % 2:  # duplicating the last node is ambiguous alone (CVE-2012-2459); safe here: the count is signed
             level = [*level, level[-1]]
         level = [_node(level[i], level[i + 1]) for i in range(0, len(level), 2)]
     return level[0]

@@ -198,7 +198,7 @@ def test_cli_files_use_successive_epochs(tmp_path: Path, fast_scrypt: None) -> N
     assert [p.name for p in snd.iterdir()] == ["state.json"]
     assert [p.name for p in rcp.iterdir()] == ["recipient.json"]
     assert b"epoch" not in (snd / "state.json").read_bytes()  # sealed, not plaintext
-    with pytest.raises(FileExistsError):
+    with pytest.raises(SystemExit):
         main.main(["init", str(snd), str(rcp)])
 
     files = []
@@ -390,7 +390,7 @@ def test_cli_encrypt_missing_source_keeps_epoch(tmp_path: Path, fast_scrypt: Non
     snd, rcp = tmp_path / "sender", tmp_path / "recipient"
     main.main(["init", str(snd), str(rcp)])
     before = (snd / "state.json").read_bytes()
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(SystemExit):
         main.main(["encrypt", str(tmp_path / "nope.txt"), str(snd)])
     assert (snd / "state.json").read_bytes() == before
 
@@ -553,7 +553,7 @@ def test_cli_keeps_plaintext_if_publishing_fails(
     _, rcp, encs, plains = _cli_setup(tmp_path, 1)
     with monkeypatch.context() as m:
         _fail_replace_for(m, ".dec")  # the state is saved, then publishing fails
-        with pytest.raises(OSError, match="disk error"):
+        with pytest.raises(SystemExit, match="disk error"):
             main.main(["decrypt", str(encs[0]), str(rcp)])
     # The key was destroyed, so the plaintext must survive in the temp file.
     assert (tmp_path / "f0.txt.dec.tmp").read_bytes() == plains[0]
@@ -570,7 +570,7 @@ def test_cli_state_save_failure_keeps_key_and_cleans_up(
     before = (rcp / "recipient.json").read_bytes()
     with monkeypatch.context() as m:
         _fail_replace_for(m, "recipient.json")
-        with pytest.raises(OSError, match="disk error"):
+        with pytest.raises(SystemExit, match="disk error"):
             main.main(["decrypt", str(encs[0]), str(rcp)])
     assert (rcp / "recipient.json").read_bytes() == before
     assert not list(tmp_path.glob("*.dec*"))  # no plaintext left behind
@@ -660,3 +660,61 @@ def test_init_prints_the_sender_key_fingerprint(
     _, pub = main._load_recipient(tmp_path / "r", "recipient-pw")
     raw = pub.public_bytes_raw()
     assert f"fingerprint: {hashlib.sha256(raw).hexdigest()[:32]}" in capsys.readouterr().out
+
+
+def test_write_atomic_cleans_up_and_is_private(tmp_path: Path) -> None:
+    import keystore
+
+    target = tmp_path / "k.json"
+    keystore.write_atomic(target, b"x")
+    assert target.read_bytes() == b"x"
+    if os.name == "posix":
+        assert target.stat().st_mode & 0o077 == 0
+    bad = tmp_path / "missing" / "k.json"
+    with pytest.raises(OSError):
+        keystore.write_atomic(bad, b"x")
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_dir_lock_is_exclusive(tmp_path: Path) -> None:
+    import keystore
+
+    with keystore.dir_lock(tmp_path), pytest.raises(ValueError, match="in use"), keystore.dir_lock(tmp_path):
+        pass
+    with keystore.dir_lock(tmp_path):
+        pass
+
+
+def test_failed_encrypt_gives_epoch_back(tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    import main as m
+
+    s, r = tmp_path / "s", tmp_path / "r"
+    m.main(["init", str(s), str(r)])
+    f = tmp_path / "a.txt"
+    f.write_bytes(b"hello")
+
+    def boom(*a: object, **k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(m, "write_stream", boom)
+    with pytest.raises(OSError):
+        m.cli_encrypt(f, s, os.environ["AFKM_SENDER_PASSWORD"])
+    st, _ = m._load_sender(s, os.environ["AFKM_SENDER_PASSWORD"])
+    assert st.epoch == 0
+
+
+def test_missing_argument_prints_usage(capsys: pytest.CaptureFixture[str]) -> None:
+    import main as m
+
+    with pytest.raises(SystemExit) as e:
+        m.main(["decrypt"])
+    assert "usage" in str(e.value)
+
+
+def test_recipient_state_rejects_too_many_skipped() -> None:
+    from ratchet import MAX_SKIPPED_KEYS, RecipientState
+
+    n = MAX_SKIPPED_KEYS + 1
+    d = {"next": n + 1, "key": "00" * 32, "skipped": {str(i): "00" * 32 for i in range(n)}}
+    with pytest.raises(ValueError):
+        RecipientState.from_dict(d)

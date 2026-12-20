@@ -27,6 +27,7 @@ def segment_key(root: bytes, index: int) -> bytes:
 def _aad(index: int, total: int) -> bytes:
     # Binds the segment to its position and the segment count:
     # reordering, dropping or truncating segments breaks authentication.
+    # "AFKM1" is a historical label: changing it would break existing files.
     return b"AFKM1" + struct.pack(">QQ", index, total)
 
 

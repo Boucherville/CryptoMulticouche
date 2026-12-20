@@ -13,6 +13,7 @@ import getpass
 import hashlib
 import json
 import os
+import struct
 import sys
 from pathlib import Path
 
@@ -29,7 +30,7 @@ from cryptography.hazmat.primitives.serialization import (
     PrivateFormat,
     PublicFormat,
 )
-from keystore import seal, unseal, write_atomic
+from keystore import dir_lock, seal, unseal, write_atomic
 from ratchet import RatchetState, RecipientState, key_at
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -175,20 +176,25 @@ def _tmp(path: Path) -> Path:
 
 
 def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
-    state, signer = _load_sender(sender_dir, password)
-    epoch, key = state.epoch, state.key
-    out = src.with_name(src.name + ".afkm")
-    size = src.stat().st_size
-    state.advance()
-    # Persist the advanced state first: a crash can skip an epoch (harmless)
-    # but can never reuse one.
-    with src.open("rb") as fin:
+    with dir_lock(sender_dir):  # load -> advance -> save must not interleave
+        state, signer = _load_sender(sender_dir, password)
+        epoch, key = state.epoch, state.key
+        out = src.with_name(src.name + ".afkm")
+        size = src.stat().st_size
+        state.advance()
+        # Persist the advanced state first: a crash can skip an epoch (harmless)
+        # but can never reuse one.
         _save_sender(sender_dir, state, signer, password)
         tmp = _tmp(out)
         try:
-            with tmp.open("wb") as fout:
+            with src.open("rb") as fin, tmp.open("wb") as fout:
                 write_stream(fin, fout, key, epoch, size, signer)
             os.replace(tmp, out)
+        except BaseException:
+            # Nothing was published, so the epoch was never used: give it back.
+            # (A hard crash cannot run this; the recipient tolerates up to MAX_SKIP skipped epochs.)
+            _save_sender(sender_dir, RatchetState(epoch, key), signer, password)
+            raise
         finally:
             tmp.unlink(missing_ok=True)
     print(f"{out} (epoch {epoch}; ratchet now at {state.epoch})")
@@ -238,6 +244,13 @@ def cli_decrypt(src: Path, recipient_dir: Path, password: str) -> Path:
     return out
 
 
+USAGE = """usage: main.py init [SENDER_DIR] [RECIPIENT_DIR]
+       main.py encrypt FILE [SENDER_DIR]
+       main.py decrypt FILE.afkm [RECIPIENT_DIR]
+       main.py verify FILE.afkm [RECIPIENT_DIR]
+       main.py [FILE]            (demo)"""
+
+
 def main(argv: list[str] | None = None) -> None:
     args = sys.argv[1:] if argv is None else argv
     cmd, rest = (args[0], args[1:]) if args else ("", [])
@@ -246,18 +259,19 @@ def main(argv: list[str] | None = None) -> None:
             sender = Path(rest[0]) if rest else SENDER_DIR
             recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
             cli_init(sender, recipient, get_password("sender", True), get_password("recipient", True))
-        elif cmd == "encrypt" and rest:
-            sender = Path(rest[1]) if len(rest) > 1 else SENDER_DIR
-            cli_encrypt(Path(rest[0]), sender, get_password("sender"))
-        elif cmd == "verify" and rest:
-            recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
-            cli_verify(Path(rest[0]), recipient, get_password("recipient"))
-        elif cmd == "decrypt" and rest:
-            recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
-            cli_decrypt(Path(rest[0]), recipient, get_password("recipient"))
+        elif cmd in ("encrypt", "verify", "decrypt"):
+            if not rest:
+                sys.exit(USAGE)
+            if cmd == "encrypt":
+                sender = Path(rest[1]) if len(rest) > 1 else SENDER_DIR
+                cli_encrypt(Path(rest[0]), sender, get_password("sender"))
+            else:
+                recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
+                fn = cli_verify if cmd == "verify" else cli_decrypt
+                fn(Path(rest[0]), recipient, get_password("recipient"))
         else:
             demo(args[0] if args else None)
-    except ValueError as e:
+    except (ValueError, OSError, struct.error) as e:
         sys.exit(f"Error: {e}")
 
 

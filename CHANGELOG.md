@@ -3,6 +3,18 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [0.3.1] - 2026-12-20
+
+Correctifs issus d'une revue de code. Format `AFKM2` et fichiers de clés inchangés.
+
+### Corrigé
+
+- Deux `encrypt` simultanés sur le même dossier émetteur pouvaient réutiliser une époque : le dossier est maintenant verrouillé pendant l'opération.
+- Un chiffrement qui échoue (disque plein, interruption) rend l'époque au lieu de la consommer. Un crash brutal peut toujours en sauter une ; le destinataire en tolère 1000.
+- Les fichiers de clés sont écrits en `0600`, avec `fsync`, et le fichier temporaire est supprimé en cas d'échec.
+- Un argument manquant affiche l'usage au lieu de lancer la démo ; les erreurs d'E/S donnent un message propre au lieu d'une trace.
+- Un état destinataire contenant plus de `MAX_SKIPPED_KEYS` clés sautées est refusé.
+
 ## [0.3.0] - 2026-12-19
 
 > **Rupture de compatibilité** : nouveau format de conteneur `AFKM2` (signé). Les

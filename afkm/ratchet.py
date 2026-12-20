@@ -93,7 +93,7 @@ class RecipientState:
             nxt, key, skipped = d["next"], bytes.fromhex(d["key"]), d["skipped"]
             if not isinstance(nxt, int) or isinstance(nxt, bool) or nxt < 0:
                 raise ValueError("bad epoch")
-            if len(key) != 32 or not isinstance(skipped, dict):
+            if len(key) != 32 or not isinstance(skipped, dict) or len(skipped) > MAX_SKIPPED_KEYS:
                 raise ValueError("bad key")
             sk = {int(e): bytes.fromhex(k) for e, k in skipped.items()}
             if any(not 0 <= e < nxt or len(k) != 32 for e, k in sk.items()):
