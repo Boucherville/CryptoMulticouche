@@ -156,7 +156,16 @@ def _save_sender(sender_dir: Path, state: RatchetState, signer: Ed25519PrivateKe
 def _load_sender(sender_dir: Path, password: str) -> tuple[RatchetState, Ed25519PrivateKey]:
     d = json.loads(unseal((sender_dir / "state.json").read_bytes(), password))
     try:
-        state = RatchetState(int(d["epoch"]), bytes.fromhex(d["key"]), int(d.get("generation", 0)))
+        if not isinstance(d, dict):
+            raise TypeError("not a mapping")
+        epoch, gen = d["epoch"], d.get("generation", 0)
+        for n in (epoch, gen):  # both travel as u32 in the containers
+            if not isinstance(n, int) or isinstance(n, bool) or not 0 <= n < 2**32:
+                raise ValueError("bad counter")
+        key = bytes.fromhex(d["key"])
+        if len(key) != 32:
+            raise ValueError("bad key")
+        state = RatchetState(epoch, key, gen)
         signer = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(d["signing_key"]))
     except KeyError as e:
         raise ValueError(OLD_KEYS) from e
@@ -199,6 +208,15 @@ def _load_recipient(recipient_dir: Path, password: str) -> tuple[RecipientState,
     return state, pub
 
 
+def _check_not_initialised(sender_dir: Path, recipient_dir: Path, revocation_dir: Path) -> None:
+    if (
+        (sender_dir / "state.json").exists()
+        or (recipient_dir / "recipient.json").exists()
+        or (revocation_dir / "revocation.json").exists()
+    ):
+        raise FileExistsError("Keys already initialised; refusing to overwrite")
+
+
 def cli_init(
     sender_dir: Path,
     recipient_dir: Path,
@@ -214,25 +232,27 @@ def cli_init(
     the recipient the ratchet and the PUBLIC keys it trusts (signing, revocation).
     The revocation private key goes in its own directory: move it OFFLINE.
     """
-    if (
-        (sender_dir / "state.json").exists()
-        or (recipient_dir / "recipient.json").exists()
-        or (revocation_dir / "revocation.json").exists()
-    ):
-        raise FileExistsError("Keys already initialised; refusing to overwrite")
+    _check_not_initialised(sender_dir, recipient_dir, revocation_dir)
     for d in (sender_dir, recipient_dir, revocation_dir):
         d.mkdir(parents=True, exist_ok=True)
-    root = generate_root_key()
-    signer, rev = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
-    written = [recipient_dir / "recipient.json", sender_dir / "state.json", revocation_dir / "revocation.json"]
-    try:  # all or nothing: a half-initialised set would block every later 'init'
-        _save_recipient(recipient_dir, RecipientState.new(root), signer.public_key(), recipient_pw, rev.public_key())
-        _save_sender(sender_dir, RatchetState.new(root), signer, sender_pw)
-        write_atomic(written[2], seal(_private_raw(rev), revocation_pw))
-    except BaseException:
-        for f in written:
-            f.unlink(missing_ok=True)
-        raise
+    with contextlib.ExitStack() as locks:
+        for d in {p.resolve(): p for p in (sender_dir, recipient_dir, revocation_dir)}.values():
+            locks.enter_context(dir_lock(d))
+        _check_not_initialised(sender_dir, recipient_dir, revocation_dir)  # again, under the locks
+        root = generate_root_key()
+        signer, rev = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+        created: list[Path] = []  # only what THIS run wrote is rolled back
+        try:  # all or nothing: a half-initialised set would block every later 'init'
+            created.append(recipient_dir / "recipient.json")
+            _save_recipient(recipient_dir, RecipientState.new(root), signer.public_key(), recipient_pw, rev.public_key())
+            created.append(sender_dir / "state.json")
+            _save_sender(sender_dir, RatchetState.new(root), signer, sender_pw)
+            created.append(revocation_dir / "revocation.json")
+            write_atomic(created[-1], seal(_private_raw(rev), revocation_pw))
+        except BaseException:
+            for f in created:
+                f.unlink(missing_ok=True)
+            raise
     print(f"Sender state: {sender_dir / 'state.json'}")
     print(f"Recipient state: {recipient_dir / 'recipient.json'}")
     print(f"Revocation key: {revocation_dir / 'revocation.json'}  <- move it OFFLINE")
@@ -326,21 +346,25 @@ def cli_revoke(sender_dir: Path, revocation_dir: Path, out: Path, sender_pw: str
     return out
 
 
-def cli_accept_revocation(src: Path, recipient_dir: Path, password: str, transfer_pw: str) -> None:
+def cli_accept_revocation(
+    src: Path, recipient_dir: Path, password: str, transfer_pw: str, force: bool = False
+) -> None:
     with dir_lock(recipient_dir):
         old_state, pub, rev = _load_recipient_full(recipient_dir, password)
         if rev is None:
             raise ValueError("No revocation key in these key files (created before 0.5.0): recreate them with 'init'")
         new, root, gen, revoked = revocation.open_cert(src.read_bytes(), rev, old_state.generation, transfer_pw)
+        if revoked != _public_raw(pub) and not force:
+            raise ValueError(
+                f"This certificate revokes a different key ({revoked.hex()[:32]}) than the one you trust "
+                f"({_fingerprint(pub)}). Normal if an attacker rotated you to his own key; otherwise a newer "
+                "certificate may exist: check the fingerprints with the sender, then use --force."
+            )
         # Old skipped keys belong to the revoked chain: dropped on purpose.
         _save_recipient(recipient_dir, RecipientState.new(root, gen), new, password, rev)
     print(f"Trusted sender key: {_fingerprint(pub)} -> {_fingerprint(new)} (ratchet restarted at epoch 0)")
     if revoked != _public_raw(pub):
-        print(
-            "WARNING: this certificate revokes a different key than the one you trusted "
-            f"({revoked.hex()[:32]}). Fine if an attacker had rotated you to his key; otherwise "
-            "a newer certificate may exist: check the fingerprints with the sender."
-        )
+        print(f"WARNING: --force applied; the certificate revoked {revoked.hex()[:32]}, not the key you trusted.")
     print(
         f"Dropped {len(old_state.skipped)} key(s) of the old chain: files from it that were not "
         "decrypted yet can no longer be opened."
@@ -403,7 +427,8 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
     if out.exists():
         raise FileExistsError(f"{out} already exists: move or delete it first")
     tmp = _tmp(out)
-    tmp.unlink(missing_ok=True)
+    if tmp.exists():  # may be the only copy of a plaintext whose key is already destroyed
+        raise FileExistsError(f"{tmp} exists: it may hold an earlier plaintext; recover it or delete it first")
     used: list[int] = []
 
     def key_for(epoch: int) -> bytes:
@@ -431,7 +456,7 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
 
 USAGE = """usage: main.py init [SENDER_DIR] [RECIPIENT_DIR] [REVOCATION_DIR]
        main.py revoke [SENDER_DIR] [REVOCATION_DIR] [OUT]
-       main.py accept-revocation FILE [RECIPIENT_DIR]
+       main.py accept-revocation FILE [RECIPIENT_DIR] [--force]
        main.py rotate-revocation [REVOCATION_DIR] [OUT]
        main.py accept-revocation-rotation FILE [RECIPIENT_DIR]
        main.py rotate-key [SENDER_DIR] [OUT]
@@ -450,6 +475,7 @@ def main(argv: list[str] | None = None) -> None:
             sender = Path(rest[0]) if rest else SENDER_DIR
             recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
             revdir = Path(rest[2]) if len(rest) > 2 else sender.parent / "revocation"
+            _check_not_initialised(sender, recipient, revdir)  # before asking for six passwords
             cli_init(
                 sender,
                 recipient,
@@ -477,8 +503,12 @@ def main(argv: list[str] | None = None) -> None:
         elif cmd == "accept-revocation":
             if not rest:
                 sys.exit(USAGE)
+            force = "--force" in rest
+            rest = [a for a in rest if a != "--force"]
             recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
-            cli_accept_revocation(Path(rest[0]), recipient, get_password("recipient"), get_password("transfer"))
+            cli_accept_revocation(
+                Path(rest[0]), recipient, get_password("recipient"), get_password("transfer"), force
+            )
         elif cmd == "rotate-key":
             sender = Path(rest[0]) if rest else SENDER_DIR
             out = Path(rest[1]) if len(rest) > 1 else sender / "rotation.afkmrot"

@@ -197,8 +197,8 @@ def test_cli_files_use_successive_epochs(tmp_path: Path, fast_scrypt: None) -> N
     import main
     snd, rcp = tmp_path / "sender", tmp_path / "recipient"
     main.main(["init", str(snd), str(rcp)])
-    assert [p.name for p in snd.iterdir()] == ["state.json"]
-    assert [p.name for p in rcp.iterdir()] == ["recipient.json"]
+    assert sorted(p.name for p in snd.iterdir() if p.name != ".lock") == ["state.json"]
+    assert sorted(p.name for p in rcp.iterdir() if p.name != ".lock") == ["recipient.json"]
     assert b"epoch" not in (snd / "state.json").read_bytes()  # sealed, not plaintext
     with pytest.raises(SystemExit):
         main.main(["init", str(snd), str(rcp)])
@@ -219,7 +219,7 @@ def test_cli_files_use_successive_epochs(tmp_path: Path, fast_scrypt: None) -> N
     plain.write_bytes(b"x")
     main.main(["encrypt", str(plain), str(snd)])
     assert main.cli_decrypt(plain.with_name("x.bin.afkm"), rcp, "recipient-pw").read_bytes() == b"x"
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(ValueError, match="key directory not found"):
         main.cli_decrypt(plain.with_name("x.bin.afkm"), tmp_path / "nokeys", "recipient-pw")
     # the sender directory alone cannot decrypt old files
     with pytest.raises(FileNotFoundError):
@@ -560,8 +560,9 @@ def test_cli_keeps_plaintext_if_publishing_fails(
             main.main(["decrypt", str(encs[0]), str(rcp)])
     # The key was destroyed, so the plaintext must survive in the temp file.
     assert (tmp_path / "f0.txt.dec.tmp").read_bytes() == plains[0]
-    with pytest.raises(SystemExit, match="already used"):
+    with pytest.raises(SystemExit, match="exists"):  # a retry must not destroy it
         main.main(["decrypt", str(encs[0]), str(rcp)])
+    assert (tmp_path / "f0.txt.dec.tmp").read_bytes() == plains[0]
 
 
 def test_cli_state_save_failure_keeps_key_and_cleans_up(
@@ -932,7 +933,7 @@ def test_revocation_works_after_attacker_rotation(tmp_path: Path, fast_scrypt: N
     # The legitimate revocation still applies, whatever signing key is trusted now.
     cert = tmp_path / "cert"
     main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(cert)])
-    main.main(["accept-revocation", str(cert), str(rcp)])
+    main.main(["accept-revocation", str(cert), str(rcp), "--force"])
     f = tmp_path / "ok.txt"
     f.write_bytes(b"legit")
     main.main(["encrypt", str(f), str(snd)])
@@ -949,7 +950,7 @@ def test_revocation_generation_increases(tmp_path: Path, fast_scrypt: None) -> N
     c1, c2 = tmp_path / "c1", tmp_path / "c2"
     main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(c1)])
     main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(c2)])
-    main.main(["accept-revocation", str(c2), str(rcp)])  # skipping c1 is fine
+    main.main(["accept-revocation", str(c2), str(rcp), "--force"])  # skipping c1 is fine
     with pytest.raises(SystemExit, match="already applied"):
         main.main(["accept-revocation", str(c1), str(rcp)])  # older: refused
 
@@ -1120,5 +1121,64 @@ def test_accept_revocation_warns_on_different_revoked_key(
     main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(c1)])
     main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(c2)])  # revokes K1, not K0
     capsys.readouterr()
-    main.main(["accept-revocation", str(c2), str(rcp)])
+    before = (rcp / "recipient.json").read_bytes()
+    with pytest.raises(SystemExit, match="--force"):
+        main.main(["accept-revocation", str(c2), str(rcp)])
+    assert (rcp / "recipient.json").read_bytes() == before  # refused BEFORE anything changed
+    main.main(["accept-revocation", str(c2), str(rcp), "--force"])
     assert "WARNING" in capsys.readouterr().out
+
+
+def test_missing_key_directory_message(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    with pytest.raises(SystemExit, match="key directory not found"):
+        main.main(["decrypt", str(tmp_path / "x.afkm"), str(tmp_path / "nope")])
+
+
+def test_init_checks_before_prompting(tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    import getpass
+
+    import main
+
+    _cli_setup(tmp_path, 0)
+    for v in ("SENDER", "RECIPIENT", "REVOCATION"):
+        monkeypatch.delenv(f"AFKM_{v}_PASSWORD")
+
+    def no_prompt(*a: object) -> str:
+        raise AssertionError("prompted although the keys exist")
+
+    monkeypatch.setattr(getpass, "getpass", no_prompt)
+    args = ["init", str(tmp_path / "sender"), str(tmp_path / "recipient"), str(tmp_path / "revocation")]
+    with pytest.raises(SystemExit, match="already initialised"):
+        main.main(args)
+
+
+def test_init_rollback_only_removes_its_own_files(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    snd, rcp, rev = tmp_path / "s", tmp_path / "r", tmp_path / "rev"
+    for d in (snd, rcp, rev):
+        d.mkdir()
+    import keystore
+
+    with keystore.dir_lock(rev), pytest.raises(SystemExit, match="in use"):  # another init holds a lock
+        main.main(["init", str(snd), str(rcp), str(rev)])
+    assert not list(tmp_path.glob("*/*.json"))
+
+
+def test_sender_state_validation(tmp_path: Path, fast_scrypt: None) -> None:
+    import json
+
+    import keystore
+    import main
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+    good = json.loads(keystore.unseal((snd / "state.json").read_bytes(), "sender-pw"))
+    for field, bad in (("epoch", -1), ("epoch", True), ("epoch", 2**32), ("key", "00" * 31), ("generation", -1)):
+        d = {**good, field: bad}
+        (snd / "state.json").write_bytes(keystore.seal(json.dumps(d).encode(), "sender-pw"))
+        with pytest.raises(ValueError, match="invalid"):
+            main._load_sender(snd, "sender-pw")

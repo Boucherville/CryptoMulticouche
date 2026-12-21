@@ -3,6 +3,18 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [0.7.2] - 2026-12-20
+
+Correctifs issus d'une revue de code. Aucun changement de format.
+
+### Corrigé
+
+- `decrypt` ne supprime plus un `.dec.tmp` existant : il peut contenir le seul exemplaire d'un clair dont la clé est déjà détruite (renommage final échoué). Il refuse de démarrer et demande de le récupérer ou de le supprimer. *(Régression de la 0.7.1.)*
+- `init` prend les verrous des trois dossiers avant de tester l'existence des clés, et n'annule que les fichiers qu'il a lui-même créés. Le test d'existence a lieu avant les mots de passe (plus de six saisies pour rien).
+- Un dossier de clés introuvable donne un message clair (`init` ?) au lieu d'une erreur sur `.lock`.
+- `accept-revocation` refuse, avant de modifier quoi que ce soit, un certificat qui révoque une autre clé que celle approuvée, sauf avec `--force` (cas d'un attaquant qui a fait pivoter le destinataire vers sa clé, ou d'un certificat plus récent manquant).
+- L'état de l'émetteur est validé au chargement (longueur de la clé, époque et génération entières dans `[0, 2^32)`).
+
 ## [0.7.1] - 2026-12-20
 
 Correctifs issus d'une revue de code. Aucun changement de format.
