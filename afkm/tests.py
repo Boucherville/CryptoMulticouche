@@ -1182,3 +1182,82 @@ def test_sender_state_validation(tmp_path: Path, fast_scrypt: None) -> None:
         (snd / "state.json").write_bytes(keystore.seal(json.dumps(d).encode(), "sender-pw"))
         with pytest.raises(ValueError, match="invalid"):
             main._load_sender(snd, "sender-pw")
+
+
+def test_keyboard_interrupt_after_publish_does_not_give_epoch_back(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+    f = tmp_path / "a.txt"
+    f.write_bytes(b"data")
+
+    def interrupt(path: Path) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(main, "fsync_dir", interrupt)  # called right after the file is published
+    with pytest.raises(KeyboardInterrupt):
+        main.cli_encrypt(f, snd, "sender-pw")
+    assert (tmp_path / "a.txt.afkm").exists()
+    st, _ = main._load_sender(snd, "sender-pw")
+    assert st.epoch == 1  # NOT rolled back: the epoch 0 key is used by the published file
+
+
+def test_keyboard_interrupt_during_state_save_keeps_plaintext(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    _, rcp, encs, plains = _cli_setup(tmp_path, 1)
+    real = main._save_recipient
+
+    def save_then_interrupt(*a: object, **k: object) -> None:
+        real(*a, **k)  # type: ignore[arg-type]  # the key is now destroyed on disk
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(main, "_save_recipient", save_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        main.cli_decrypt(encs[0], rcp, "recipient-pw")
+    assert (tmp_path / "f0.txt.dec.tmp").read_bytes() == plains[0]
+
+
+def test_directory_fsync_failure_is_not_a_write_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import keystore
+
+    if os.name != "posix":
+        pytest.skip("directory fsync is POSIX only")
+
+    def refuse(fd: int) -> None:
+        raise OSError("EINVAL")
+
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+    keystore.write_atomic(tmp_path / "k", b"x")
+    monkeypatch.setattr(os, "fsync", refuse)
+    keystore.fsync_dir(tmp_path)  # must not raise
+
+
+def test_exclusive_write_never_overwrites(tmp_path: Path) -> None:
+    import keystore
+
+    target = tmp_path / "cert"
+    keystore.write_atomic(target, b"first", exclusive=True)
+    with pytest.raises(FileExistsError):
+        keystore.write_atomic(target, b"second", exclusive=True)
+    assert target.read_bytes() == b"first"
+    assert not list(tmp_path.glob("*.tmp"))
+    keystore.write_atomic(target, b"third")  # the default mode still replaces
+    assert target.read_bytes() == b"third"
+
+
+def test_non_json_key_payload_is_reported_as_invalid(tmp_path: Path, fast_scrypt: None) -> None:
+    import keystore
+    import main
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 0)
+    (snd / "state.json").write_bytes(keystore.seal(b"not json", "sender-pw"))
+    with pytest.raises(ValueError, match="invalid"):
+        main._load_sender(snd, "sender-pw")
+    (rcp / "recipient.json").write_bytes(keystore.seal(b"\xff\xfe", "recipient-pw"))
+    with pytest.raises(ValueError, match="invalid"):
+        main._load_recipient_full(rcp, "recipient-pw")

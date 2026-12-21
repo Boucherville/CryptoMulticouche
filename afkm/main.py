@@ -25,6 +25,7 @@ import os
 import struct
 import sys
 from pathlib import Path
+from typing import Any
 
 import revocation
 import rotation
@@ -41,7 +42,7 @@ from cryptography.hazmat.primitives.serialization import (
     PrivateFormat,
     PublicFormat,
 )
-from keystore import dir_lock, seal, unseal, write_atomic
+from keystore import dir_lock, fsync_dir, publish_exclusive, seal, unseal, write_atomic
 from ratchet import RatchetState, RecipientState, key_at
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -55,7 +56,16 @@ CORRUPT = "Key file content is invalid (corrupted?): restore it from a backup"
 
 def _refuse_existing(path: Path) -> None:
     if path.exists():
-        raise FileExistsError(f"{path} already exists: hand it over or delete it first")
+        raise FileExistsError(
+            f"{path} already exists: hand it over, or delete it if it is a leftover of an interrupted command"
+        )
+
+
+def _json(blob: bytes) -> Any:
+    try:
+        return json.loads(blob)
+    except ValueError as e:  # valid AES-GCM content that is not JSON
+        raise ValueError(CORRUPT) from e
 
 
 def _private_raw(sk: Ed25519PrivateKey) -> bytes:
@@ -154,7 +164,7 @@ def _save_sender(sender_dir: Path, state: RatchetState, signer: Ed25519PrivateKe
 
 
 def _load_sender(sender_dir: Path, password: str) -> tuple[RatchetState, Ed25519PrivateKey]:
-    d = json.loads(unseal((sender_dir / "state.json").read_bytes(), password))
+    d = _json(unseal((sender_dir / "state.json").read_bytes(), password))
     try:
         if not isinstance(d, dict):
             raise TypeError("not a mapping")
@@ -190,7 +200,7 @@ def _save_recipient(
 def _load_recipient_full(
     recipient_dir: Path, password: str
 ) -> tuple[RecipientState, Ed25519PublicKey, Ed25519PublicKey | None]:
-    d = json.loads(unseal((recipient_dir / "recipient.json").read_bytes(), password))
+    d = _json(unseal((recipient_dir / "recipient.json").read_bytes(), password))
     state = RecipientState.from_dict(d)
     try:
         pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(d["sender_pub"]))
@@ -276,14 +286,20 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
         # but can never reuse one.
         _save_sender(sender_dir, state, signer, password)
         tmp = _tmp(out)
+        published = False
         try:
             with src.open("rb") as fin, tmp.open("wb") as fout:
                 write_stream(fin, fout, key, epoch, size, signer)
-            os.replace(tmp, out)
+                fout.flush()
+                os.fsync(fout.fileno())  # the data must be on disk before the name appears
+            publish_exclusive(tmp, out)
+            published = True
+            fsync_dir(out.parent)
         except BaseException:
-            # Nothing was published, so the epoch was never used: give it back.
-            # (A hard crash cannot run this; the recipient tolerates up to MAX_SKIP skipped epochs.)
-            _save_sender(sender_dir, RatchetState(epoch, key, state.generation), signer, password)
+            if not published:
+                # Nothing was published, so the epoch was never used: give it back.
+                # (A hard crash cannot run this; the recipient tolerates up to MAX_SKIP skipped epochs.)
+                _save_sender(sender_dir, RatchetState(epoch, key, state.generation), signer, password)
             raise
         finally:
             tmp.unlink(missing_ok=True)
@@ -292,13 +308,15 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
 
 
 def cli_rotate_key(sender_dir: Path, out: Path, password: str) -> Path:
-    """Replace the signing key. The rotation file is written BEFORE the state: if we
-    crash in between, the old key is still in place and nothing was handed out."""
+    """Replace the signing key. The rotation file is written BEFORE the state, so that a
+    crash can never leave the sender with a new key and no certificate to migrate the
+    recipient. A hard crash between the two leaves a rotation file for a key that was
+    never stored: delete it (the next run refuses to overwrite it) and start again."""
     with dir_lock(sender_dir):
         _refuse_existing(out)
         state, old = _load_sender(sender_dir, password)
         new = Ed25519PrivateKey.generate()
-        write_atomic(out, rotation.make(old, new.public_key()))
+        write_atomic(out, rotation.make(old, new.public_key()), exclusive=True)
         try:
             _save_sender(sender_dir, state, new, password)
         except BaseException:
@@ -321,7 +339,8 @@ def cli_accept_rotation(src: Path, recipient_dir: Path, password: str) -> None:
 
 def cli_revoke(sender_dir: Path, revocation_dir: Path, out: Path, sender_pw: str, revocation_pw: str, transfer_pw: str) -> Path:
     """Compromise recovery. Needs the OFFLINE revocation key. Writes the certificate
-    BEFORE replacing the sender state, so a crash leaves the old state usable."""
+    BEFORE replacing the sender state, so a crash leaves the old state usable (a certificate
+    left behind by a hard crash is refused on the next run: delete it)."""
     with contextlib.ExitStack() as locks:
         locks.enter_context(dir_lock(revocation_dir))
         if sender_dir.resolve() != revocation_dir.resolve():  # one lock per distinct directory
@@ -333,7 +352,7 @@ def cli_revoke(sender_dir: Path, revocation_dir: Path, out: Path, sender_pw: str
         state, old = _load_sender(sender_dir, sender_pw)
         new, root = Ed25519PrivateKey.generate(), generate_root_key()
         gen = state.generation + 1
-        write_atomic(out, revocation.make(rev, old.public_key(), new.public_key(), root, transfer_pw, gen))
+        write_atomic(out, revocation.make(rev, old.public_key(), new.public_key(), root, transfer_pw, gen), exclusive=True)
         try:
             _save_sender(sender_dir, RatchetState.new(root, gen), new, sender_pw)
         except BaseException:
@@ -379,7 +398,7 @@ def cli_rotate_revocation(revocation_dir: Path, out: Path, password: str) -> Pat
             unseal((revocation_dir / "revocation.json").read_bytes(), password)
         )
         new = Ed25519PrivateKey.generate()
-        write_atomic(out, rotation.make(old, new.public_key(), revocation=True))
+        write_atomic(out, rotation.make(old, new.public_key(), revocation=True), exclusive=True)
         try:
             write_atomic(revocation_dir / "revocation.json", seal(_private_raw(new), password))
         except BaseException:
@@ -440,10 +459,17 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         with src.open("rb") as fin, os.fdopen(fd, "wb") as fout:
             decrypt_stream(fin, fout, pub, key_for)
+            fout.flush()
+            os.fsync(fout.fileno())  # the plaintext must be on disk BEFORE the key is destroyed
         state.consume(used[0])
-        _save_recipient(recipient_dir, state, pub, password, rev)
-        keep_tmp = True  # the key is gone now: never delete the only copy of the plaintext
+        keep_tmp = True  # from here an interrupt must never delete the only copy of the plaintext
+        try:
+            _save_recipient(recipient_dir, state, pub, password, rev)
+        except Exception:
+            keep_tmp = False  # the state write is atomic: the old state, key included, is intact
+            raise
         os.replace(tmp, out)
+        fsync_dir(out.parent)
         keep_tmp = False
     except InvalidTag as e:
         raise ValueError("Authentication failed: wrong key or tampered file") from e

@@ -3,6 +3,19 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [0.7.3] - 2026-12-21
+
+Correctifs issus d'une revue de code. Aucun changement de format.
+
+### Corrigé
+
+- `decrypt` synchronise le clair sur disque (`fsync`) avant de détruire la clé, et un Ctrl-C ou un arrêt pendant l'enregistrement de l'état ne supprime plus le `.dec.tmp` (supprimé seulement si l'écriture de l'état échoue proprement, l'ancien état étant alors intact).
+- `encrypt` ne rend plus l'époque si l'interruption arrive après la publication du `.afkm` (la clé de l'époque est alors utilisée) ; il synchronise le chiffré avant de le publier.
+- La synchronisation du dossier parent après un renommage est « au mieux » : un système de fichiers qui la refuse ne fait plus passer une écriture réussie pour un échec (et ne déclenche plus la suppression du certificat).
+- Les fichiers de sortie (`.afkm`, certificats de rotation et de révocation) sont publiés sans jamais en écraser un existant (`os.link` / `os.rename`), sans fenêtre entre le test et la publication.
+- Un fichier de clés dont le contenu n'est pas du JSON est signalé comme invalide.
+- Documentation : un arrêt brutal entre l'écriture d'un certificat et celle de l'état peut laisser un certificat orphelin ; le message « existe déjà » indique de le supprimer.
+
 ## [0.7.2] - 2026-12-20
 
 Correctifs issus d'une revue de code. Aucun changement de format.

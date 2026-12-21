@@ -61,11 +61,36 @@ def unseal(blob: bytes, password: str) -> bytes:
         raise ValueError("Wrong password or corrupted key file") from e
 
 
-def write_atomic(path: Path, data: bytes) -> None:
+def fsync_dir(directory: Path) -> None:
+    """Make a rename durable (POSIX). Best effort: some filesystems refuse it, and by
+    then the rename has already happened, so an error here must not look like a failure."""
+    if sys.platform == "win32":
+        return
+    try:
+        dfd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def publish_exclusive(tmp: Path, dst: Path) -> None:
+    """Move tmp to dst, failing with FileExistsError instead of overwriting (no TOCTOU gap)."""
+    if sys.platform == "win32":
+        os.rename(tmp, dst)  # refuses to overwrite on Windows
+    else:
+        os.link(tmp, dst)  # atomic, fails if dst exists; the caller removes tmp
+
+
+def write_atomic(path: Path, data: bytes, *, exclusive: bool = False) -> None:
     """Write to a temp file in the same directory, then replace: no half-written key file.
 
     The file is created 0600, fsynced before the rename, and the temp file is
-    removed if anything fails.
+    removed if anything fails. With exclusive=True an existing `path` is never overwritten.
     """
     tmp = path.with_name(path.name + ".tmp")
     tmp.unlink(missing_ok=True)
@@ -75,13 +100,11 @@ def write_atomic(path: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
-        if sys.platform != "win32":  # make the rename itself durable
-            dfd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
+        if exclusive:
+            publish_exclusive(tmp, path)
+        else:
+            os.replace(tmp, path)
+        fsync_dir(path.parent)
     finally:
         tmp.unlink(missing_ok=True)
 
