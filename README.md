@@ -42,12 +42,12 @@ python afkm\main.py init                       # crée keys\sender\state.json et
 python afkm\main.py encrypt data\sample.txt    # écrit data\sample.txt.afkm
 python afkm\main.py verify data\sample.txt.afkm    # signature + Merkle seulement, sans rien consommer
 python afkm\main.py decrypt data\sample.txt.afkm   # écrit data\sample.txt.dec (UNE SEULE fois par fichier)
-python afkm\main.py rotate-key                      # nouvelle clé de signature + keys\sender\rotation.afkmrot
+python afkm\main.py rotate-key                      # nouvelle clé de signature + keys\sender\rotation-DATE.afkmrot
 python afkm\main.py accept-rotation rotation.afkmrot   # côté destinataire : fait confiance à la nouvelle clé
 python afkm\main.py revoke                          # compromission : certificat signé par la clé de révocation (hors ligne)
-python afkm\main.py accept-revocation keys\revocation\revocation.afkmrev   # côté destinataire
+python afkm\main.py accept-revocation keys\revocation\revocation-DATE.afkmrev   # côté destinataire
 python afkm\main.py rotate-revocation               # change la clé de révocation (l'ancienne signe la nouvelle)
-python afkm\main.py accept-revocation-rotation keys\revocation\revocation-rotation.afkmrot   # côté destinataire
+python afkm\main.py accept-revocation-rotation keys\revocation\revocation-rotation-DATE.afkmrot   # côté destinataire
 ```
 
 **Mots de passe** : `state.json` et `recipient.json` sont chiffrés (scrypt, N=2^17,

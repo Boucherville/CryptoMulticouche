@@ -110,13 +110,14 @@ def verify_stream(src: BinaryIO, public_key: Ed25519PublicKey) -> tuple[int, int
     size = src.seek(0, os.SEEK_END)
     src.seek(0)
     header = src.read(_HEADER.size)
-    if len(header) < _HEADER.size or size < _HEADER.size + SIG_LEN:
-        raise ValueError("Truncated AFKM container")
-    magic, epoch, count, mroot = _HEADER.unpack(header)
+    magic = header[: len(MAGIC)]  # identify the format before judging the size
     if magic == _LEGACY_MAGIC:
         raise ValueError("Unsigned AFKM1 container refused (no origin authentication): re-encrypt it")
     if magic != MAGIC:
         raise ValueError("Not an AFKM container")
+    if len(header) < _HEADER.size or size < _HEADER.size + SIG_LEN:
+        raise ValueError("Truncated AFKM container")
+    _, epoch, count, mroot = _HEADER.unpack(header)
     src.seek(size - SIG_LEN)
     signature = src.read(SIG_LEN)
     try:

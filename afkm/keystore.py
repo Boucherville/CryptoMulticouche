@@ -83,7 +83,13 @@ def publish_exclusive(tmp: Path, dst: Path) -> None:
     if sys.platform == "win32":
         os.rename(tmp, dst)  # refuses to overwrite on Windows
     else:
-        os.link(tmp, dst)  # atomic, fails if dst exists; the caller removes tmp
+        try:
+            os.link(tmp, dst)  # atomic, fails if dst exists; the caller removes tmp
+        except FileExistsError:
+            raise
+        except OSError:  # no hard links here (FAT/exFAT, some network or FUSE mounts)
+            os.close(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))  # reserve the name
+            os.replace(tmp, dst)
 
 
 def write_atomic(path: Path, data: bytes, *, exclusive: bool = False) -> None:

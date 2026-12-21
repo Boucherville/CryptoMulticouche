@@ -8,7 +8,7 @@
     main.py encrypt FILE [SENDER_DIR]           write signed FILE.afkm, advance the ratchet
     main.py decrypt FILE.afkm [RECIPIENT_DIR]   verify signature, decrypt once, destroy the key
     main.py verify FILE.afkm [RECIPIENT_DIR]    check signature and Merkle root only (no state change)
-    main.py rotate-key [SENDER_DIR] [OUT]       new signing key; OUT (default SENDER_DIR/rotation.afkmrot)
+    main.py rotate-key [SENDER_DIR] [OUT]       new signing key; OUT (default SENDER_DIR/rotation-DATE.afkmrot)
                                                 is signed by the old key, to hand to the recipient
     main.py accept-rotation FILE [RECIPIENT_DIR]   trust the new key if the old one vouches for it
     main.py revoke [SENDER_DIR] [REVOCATION_DIR] [OUT]   compromise: new signing key AND new root, certificate
@@ -24,6 +24,7 @@ import json
 import os
 import struct
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -54,8 +55,12 @@ OLD_KEYS = "Key files from an older version: recreate them with 'init'"
 CORRUPT = "Key file content is invalid (corrupted?): restore it from a backup"
 
 
+def _stamp() -> str:
+    return time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+
+
 def _refuse_existing(path: Path) -> None:
-    if path.exists():
+    if os.path.lexists(path):
         raise FileExistsError(
             f"{path} already exists: hand it over, or delete it if it is a leftover of an interrupted command"
         )
@@ -280,23 +285,29 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
         _refuse_existing(out)  # before an epoch is consumed
         state, signer = _load_sender(sender_dir, password)
         epoch, key = state.epoch, state.key
+        if epoch + 1 >= 2**32:  # the counter is a u32 on disk and in the container
+            raise ValueError("Epoch counter exhausted: run 'revoke' (new root) before encrypting more")
         size = src.stat().st_size
         state.advance()
         # Persist the advanced state first: a crash can skip an epoch (harmless)
         # but can never reuse one.
         _save_sender(sender_dir, state, signer, password)
         tmp = _tmp(out)
-        published = False
+        maybe_published = False
         try:
             with src.open("rb") as fin, tmp.open("wb") as fout:
                 write_stream(fin, fout, key, epoch, size, signer)
                 fout.flush()
                 os.fsync(fout.fileno())  # the data must be on disk before the name appears
-            publish_exclusive(tmp, out)
-            published = True
+            maybe_published = True  # from here an interrupt may have left the file behind
+            try:
+                publish_exclusive(tmp, out)
+            except Exception:
+                maybe_published = False  # an ordinary error: the name was not taken
+                raise
             fsync_dir(out.parent)
         except BaseException:
-            if not published:
+            if not maybe_published:
                 # Nothing was published, so the epoch was never used: give it back.
                 # (A hard crash cannot run this; the recipient tolerates up to MAX_SKIP skipped epochs.)
                 _save_sender(sender_dir, RatchetState(epoch, key, state.generation), signer, password)
@@ -443,7 +454,7 @@ def cli_decrypt(src: Path, recipient_dir: Path, password: str) -> Path:
 def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
     state, pub, rev = _load_recipient_full(recipient_dir, password)
     out = src.with_suffix(".dec") if src.suffix == ".afkm" else src.with_name(src.name + ".dec")
-    if out.exists():
+    if os.path.lexists(out):
         raise FileExistsError(f"{out} already exists: move or delete it first")
     tmp = _tmp(out)
     if tmp.exists():  # may be the only copy of a plaintext whose key is already destroyed
@@ -468,7 +479,10 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
         except Exception:
             keep_tmp = False  # the state write is atomic: the old state, key included, is intact
             raise
-        os.replace(tmp, out)
+        try:
+            publish_exclusive(tmp, out)  # never overwrite something that appeared meanwhile
+        except FileExistsError:
+            raise FileExistsError(f"{out} appeared while decrypting; the plaintext is kept in {tmp}") from None
         fsync_dir(out.parent)
         keep_tmp = False
     except InvalidTag as e:
@@ -513,13 +527,13 @@ def main(argv: list[str] | None = None) -> None:
         elif cmd == "revoke":
             sender = Path(rest[0]) if rest else SENDER_DIR
             revdir = Path(rest[1]) if len(rest) > 1 else sender.parent / "revocation"
-            out = Path(rest[2]) if len(rest) > 2 else revdir / "revocation.afkmrev"
+            out = Path(rest[2]) if len(rest) > 2 else revdir / f"revocation-{_stamp()}.afkmrev"
             cli_revoke(
                 sender, revdir, out, get_password("sender"), get_password("revocation"), get_password("transfer", True)
             )
         elif cmd == "rotate-revocation":
             revdir = Path(rest[0]) if rest else SENDER_DIR.parent / "revocation"
-            out = Path(rest[1]) if len(rest) > 1 else revdir / "revocation-rotation.afkmrot"
+            out = Path(rest[1]) if len(rest) > 1 else revdir / f"revocation-rotation-{_stamp()}.afkmrot"
             cli_rotate_revocation(revdir, out, get_password("revocation"))
         elif cmd == "accept-revocation-rotation":
             if not rest:
@@ -537,7 +551,7 @@ def main(argv: list[str] | None = None) -> None:
             )
         elif cmd == "rotate-key":
             sender = Path(rest[0]) if rest else SENDER_DIR
-            out = Path(rest[1]) if len(rest) > 1 else sender / "rotation.afkmrot"
+            out = Path(rest[1]) if len(rest) > 1 else sender / f"rotation-{_stamp()}.afkmrot"
             cli_rotate_key(sender, out, get_password("sender"))
         elif cmd == "accept-rotation":
             if not rest:

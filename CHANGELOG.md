@@ -3,6 +3,22 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [0.7.4] - 2026-12-21
+
+Correctifs issus d'une revue de code. Aucun changement de format. **Les noms de sortie par défaut changent** (voir plus bas).
+
+### Corrigé
+
+- `decrypt` publie le clair sans jamais écraser un fichier apparu entre-temps (y compris un lien symbolique brisé) ; si c'est le cas, le clair reste dans `*.dec.tmp`.
+- `encrypt` : une interruption pendant la publication du `.afkm` ne rend plus l'époque (elle est sautée, jamais réutilisée). Le retour en arrière n'a lieu que si la publication a échoué avec une erreur ordinaire.
+- La publication sans écrasement replie sur la réservation exclusive du nom quand les liens physiques ne sont pas disponibles (FAT/exFAT, certains partages réseau).
+- `encrypt` refuse d'enregistrer un état illisible quand le compteur d'époque (32 bits) arrive au bout : il demande une révocation.
+- Message d'erreur du conteneur : le format (`AFKM1` non signé, ou pas AFKM) est reconnu avant de juger la taille.
+
+### Modifié
+
+- Noms par défaut horodatés (UTC) : `rotation-AAAAMMJJ-HHMMSS.afkmrot`, `revocation-AAAAMMJJ-HHMMSS.afkmrev`, `revocation-rotation-AAAAMMJJ-HHMMSS.afkmrot`. Une deuxième rotation ne bute plus sur le fichier de la première.
+
 ## [0.7.3] - 2026-12-21
 
 Correctifs issus d'une revue de code. Aucun changement de format.

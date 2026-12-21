@@ -555,7 +555,10 @@ def test_cli_keeps_plaintext_if_publishing_fails(
 
     _, rcp, encs, plains = _cli_setup(tmp_path, 1)
     with monkeypatch.context() as m:
-        _fail_replace_for(m, ".dec")  # the state is saved, then publishing fails
+        def refuse(tmp: Path, dst: Path) -> None:
+            raise OSError("disk error")
+
+        m.setattr(main, "publish_exclusive", refuse)  # the state is saved, then publishing fails
         with pytest.raises(SystemExit, match="disk error"):
             main.main(["decrypt", str(encs[0]), str(rcp)])
     # The key was destroyed, so the plaintext must survive in the temp file.
@@ -1261,3 +1264,103 @@ def test_non_json_key_payload_is_reported_as_invalid(tmp_path: Path, fast_scrypt
     (rcp / "recipient.json").write_bytes(keystore.seal(b"\xff\xfe", "recipient-pw"))
     with pytest.raises(ValueError, match="invalid"):
         main._load_recipient_full(rcp, "recipient-pw")
+
+
+def test_decrypt_does_not_overwrite_a_file_that_appears_meanwhile(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    _, rcp, encs, plains = _cli_setup(tmp_path, 1)
+    out = encs[0].with_suffix(".dec")
+    real = main._save_recipient
+
+    def save_then_create(*a: object, **k: object) -> None:
+        real(*a, **k)  # type: ignore[arg-type]
+        out.write_bytes(b"someone else's file")  # appears after the existence check
+
+    monkeypatch.setattr(main, "_save_recipient", save_then_create)
+    with pytest.raises(SystemExit, match="appeared while decrypting"):
+        main.main(["decrypt", str(encs[0]), str(rcp)])
+    assert out.read_bytes() == b"someone else's file"
+    assert (tmp_path / "f0.txt.dec.tmp").read_bytes() == plains[0]
+
+
+def test_publish_exclusive_falls_back_without_hard_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import keystore
+
+    if os.name != "posix":
+        pytest.skip("os.link is the POSIX path")
+
+    def no_links(src: object, dst: object) -> None:
+        raise PermissionError("no hard links on this filesystem")
+
+    monkeypatch.setattr(os, "link", no_links)
+    tmp, dst = tmp_path / "a.tmp", tmp_path / "a"
+    tmp.write_bytes(b"x")
+    keystore.publish_exclusive(tmp, dst)
+    assert dst.read_bytes() == b"x"
+    tmp.write_bytes(b"y")
+    with pytest.raises(FileExistsError):
+        keystore.publish_exclusive(tmp, dst)
+    assert dst.read_bytes() == b"x"
+
+
+def test_interrupt_during_publish_does_not_give_epoch_back(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+    f = tmp_path / "a.txt"
+    f.write_bytes(b"data")
+    from keystore import publish_exclusive as real
+
+    def publish_then_interrupt(tmp: Path, dst: Path) -> None:
+        real(tmp, dst)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(main, "publish_exclusive", publish_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        main.cli_encrypt(f, snd, "sender-pw")
+    assert main._load_sender(snd, "sender-pw")[0].epoch == 1  # skipped, never reused
+
+
+def test_epoch_counter_exhaustion_is_refused_before_saving(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+    from ratchet import RatchetState
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+    st, signer = main._load_sender(snd, "sender-pw")
+    main._save_sender(snd, RatchetState(2**32 - 1, st.key), signer, "sender-pw")
+    f = tmp_path / "a.txt"
+    f.write_bytes(b"x")
+    before = (snd / "state.json").read_bytes()
+    with pytest.raises(SystemExit, match="exhausted"):
+        main.main(["encrypt", str(f), str(snd)])
+    assert (snd / "state.json").read_bytes() == before  # still loadable
+
+
+def test_default_output_names_do_not_collide(tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    import main
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+    stamps = iter(["20260101-000000", "20260101-000001"])
+    monkeypatch.setattr(main, "_stamp", lambda: next(stamps))
+    main.main(["rotate-key", str(snd)])
+    main.main(["rotate-key", str(snd)])  # a second rotation no longer needs a manual cleanup
+    assert len(list(snd.glob("rotation-*.afkmrot"))) == 2
+
+
+def test_container_identifies_format_before_size(tmp_path: Path) -> None:
+    import io
+
+    from container import verify_stream
+
+    pub = Ed25519PrivateKey.generate().public_key()
+    with pytest.raises(ValueError, match="Unsigned AFKM1"):
+        verify_stream(io.BytesIO(b"AFKM1\x00" + b"\x00" * 20), pub)
+    with pytest.raises(ValueError, match="Not an AFKM"):
+        verify_stream(io.BytesIO(b"hello"), pub)
+    with pytest.raises(ValueError, match="Truncated"):
+        verify_stream(io.BytesIO(b"AFKM2\x00" + b"\x00" * 20), pub)
