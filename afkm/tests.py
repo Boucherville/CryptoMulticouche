@@ -1364,3 +1364,101 @@ def test_container_identifies_format_before_size(tmp_path: Path) -> None:
         verify_stream(io.BytesIO(b"hello"), pub)
     with pytest.raises(ValueError, match="Truncated"):
         verify_stream(io.BytesIO(b"AFKM2\x00" + b"\x00" * 20), pub)
+
+
+def test_failed_fallback_publish_leaves_no_placeholder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import keystore
+
+    if os.name != "posix":
+        pytest.skip("os.link is the POSIX path")
+
+    def no_links(src: object, dst: object) -> None:
+        raise PermissionError("no hard links")
+
+    def broken_replace(src: object, dst: object) -> None:
+        raise OSError("io error")
+
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(os, "replace", broken_replace)
+    tmp, dst = tmp_path / "a.tmp", tmp_path / "a"
+    tmp.write_bytes(b"x")
+    with pytest.raises(OSError, match="io error"):
+        keystore.publish_exclusive(tmp, dst)
+    assert not dst.exists()
+
+
+def test_rollback_failure_keeps_the_original_error(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import main
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+    f = tmp_path / "a.txt"
+    f.write_bytes(b"x")
+    real = main._save_sender
+    calls: list[int] = []
+
+    def save(*a: object, **k: object) -> None:
+        calls.append(1)
+        if len(calls) > 1:  # the rollback write fails too
+            raise OSError("rollback disk full")
+        real(*a, **k)  # type: ignore[arg-type]
+
+    def broken_stream(*a: object, **k: object) -> None:
+        raise OSError("original failure")
+
+    monkeypatch.setattr(main, "_save_sender", save)
+    monkeypatch.setattr(main, "write_stream", broken_stream)
+    with pytest.raises(SystemExit, match="original failure"):
+        main.main(["encrypt", str(f), str(snd)])
+    assert "skipped" in capsys.readouterr().err
+
+
+def test_lock_error_is_not_always_reported_as_contention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno
+
+    import keystore
+
+    if os.name != "posix":
+        pytest.skip("fcntl is POSIX only")
+    import fcntl
+
+    def no_locking(fd: int, op: int) -> None:
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_locking)
+    with pytest.raises(ValueError, match="cannot lock"), keystore.dir_lock(tmp_path):
+        pass
+
+
+def test_old_recipient_file_without_next_suggests_init(tmp_path: Path, fast_scrypt: None) -> None:
+    import json
+
+    import keystore
+    import main
+
+    _, rcp, _, _ = _cli_setup(tmp_path, 0)
+    d = json.loads(keystore.unseal((rcp / "recipient.json").read_bytes(), "recipient-pw"))
+    del d["next"]
+    (rcp / "recipient.json").write_bytes(keystore.seal(json.dumps(d).encode(), "recipient-pw"))
+    with pytest.raises(ValueError, match="older version"):
+        main._load_recipient_full(rcp, "recipient-pw")
+
+
+def test_rotate_revocation_requires_the_directory() -> None:
+    import main
+
+    with pytest.raises(SystemExit, match="usage"):
+        main.main(["rotate-revocation"])
+
+
+def test_revocation_counter_exhaustion_is_a_clear_error(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+    from ratchet import RatchetState
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+    st, signer = main._load_sender(snd, "sender-pw")
+    main._save_sender(snd, RatchetState(0, st.key, 2**32 - 1), signer, "sender-pw")
+    with pytest.raises(SystemExit, match="exhausted"):
+        main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(tmp_path / "c")])
+    assert not (tmp_path / "c").exists()

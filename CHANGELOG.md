@@ -3,6 +3,22 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [0.7.5] - 2026-12-21
+
+Correctifs issus d'une revue de code. Aucun changement de format. **`rotate-revocation` exige maintenant le dossier de révocation en argument.**
+
+### Corrigé
+
+- Publication sans liens physiques (FAT/exFAT, partages réseau) : le fichier vide réservé est supprimé si le remplacement échoue ; un arrêt brutal entre les deux étapes peut en laisser un (à supprimer).
+- `encrypt` : si la restauration de l'époque échoue aussi, l'erreur d'origine reste celle qui est affichée (avertissement sur stderr).
+- `revoke` donne un message clair quand le compteur de génération (32 bits) est épuisé ; commentaire corrigé.
+- Le verrou ne parle de « autre processus » que pour une vraie contention ; un système de fichiers sans verrous donne un message explicite.
+- Un ancien `recipient.json` sans les champs attendus suggère de refaire `init`.
+
+### Modifié
+
+- `rotate-revocation REPERTOIRE_REVOCATION [SORTIE]` : plus de dossier par défaut (il pouvait viser un autre déploiement que celui d'`init`).
+
 ## [0.7.4] - 2026-12-21
 
 Correctifs issus d'une revue de code. Aucun changement de format. **Les noms de sortie par défaut changent** (voir plus bas).

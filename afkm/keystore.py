@@ -1,5 +1,6 @@
 """Password-protected key files: scrypt -> AES-256-GCM, with atomic writes."""
 import contextlib
+import errno
 import json
 import os
 import sys
@@ -79,7 +80,10 @@ def fsync_dir(directory: Path) -> None:
 
 
 def publish_exclusive(tmp: Path, dst: Path) -> None:
-    """Move tmp to dst, failing with FileExistsError instead of overwriting (no TOCTOU gap)."""
+    """Move tmp to dst, failing with FileExistsError instead of overwriting (no TOCTOU gap).
+
+    Without hard links the name is first reserved with an empty file, then replaced: a
+    hard kill between the two leaves a zero-length `dst` behind (delete it)."""
     if sys.platform == "win32":
         os.rename(tmp, dst)  # refuses to overwrite on Windows
     else:
@@ -89,7 +93,11 @@ def publish_exclusive(tmp: Path, dst: Path) -> None:
             raise
         except OSError:  # no hard links here (FAT/exFAT, some network or FUSE mounts)
             os.close(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))  # reserve the name
-            os.replace(tmp, dst)
+            try:
+                os.replace(tmp, dst)
+            except Exception:
+                dst.unlink(missing_ok=True)  # do not leave the empty placeholder behind
+                raise
 
 
 def write_atomic(path: Path, data: bytes, *, exclusive: bool = False) -> None:
@@ -132,7 +140,9 @@ def dir_lock(directory: Path) -> Iterator[None]:
 
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as e:
-            raise ValueError(f"{directory} is in use by another afkm process") from e
+            if e.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):  # contention
+                raise ValueError(f"{directory} is in use by another afkm process") from e
+            raise ValueError(f"{directory}: cannot lock this directory ({e}); is it on a filesystem without locking?") from e
         try:
             yield
         finally:

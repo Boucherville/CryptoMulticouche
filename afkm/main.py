@@ -14,7 +14,7 @@
     main.py revoke [SENDER_DIR] [REVOCATION_DIR] [OUT]   compromise: new signing key AND new root, certificate
                                                 signed by the OFFLINE revocation key (REVOCATION_DIR)
     main.py accept-revocation FILE [RECIPIENT_DIR]   apply it (asks the transfer password)
-    main.py rotate-revocation [REVOCATION_DIR] [OUT]   new revocation key, vouched for by the old one
+    main.py rotate-revocation REVOCATION_DIR [OUT]   new revocation key, vouched for by the old one
     main.py accept-revocation-rotation FILE [RECIPIENT_DIR]   trust the new revocation key
 """
 import contextlib
@@ -174,7 +174,7 @@ def _load_sender(sender_dir: Path, password: str) -> tuple[RatchetState, Ed25519
         if not isinstance(d, dict):
             raise TypeError("not a mapping")
         epoch, gen = d["epoch"], d.get("generation", 0)
-        for n in (epoch, gen):  # both travel as u32 in the containers
+        for n in (epoch, gen):  # the epoch is a u32 in the container, the generation in the certificate
             if not isinstance(n, int) or isinstance(n, bool) or not 0 <= n < 2**32:
                 raise ValueError("bad counter")
         key = bytes.fromhex(d["key"])
@@ -206,6 +206,8 @@ def _load_recipient_full(
     recipient_dir: Path, password: str
 ) -> tuple[RecipientState, Ed25519PublicKey, Ed25519PublicKey | None]:
     d = _json(unseal((recipient_dir / "recipient.json").read_bytes(), password))
+    if isinstance(d, dict) and not {"next", "key", "skipped"} <= d.keys():
+        raise ValueError(OLD_KEYS)
     state = RecipientState.from_dict(d)
     try:
         pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(d["sender_pub"]))
@@ -310,7 +312,10 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
             if not maybe_published:
                 # Nothing was published, so the epoch was never used: give it back.
                 # (A hard crash cannot run this; the recipient tolerates up to MAX_SKIP skipped epochs.)
-                _save_sender(sender_dir, RatchetState(epoch, key, state.generation), signer, password)
+                try:
+                    _save_sender(sender_dir, RatchetState(epoch, key, state.generation), signer, password)
+                except OSError as e2:  # keep the ORIGINAL error: it is the one the user needs
+                    print(f"Warning: could not give epoch {epoch} back ({e2}); it is skipped.", file=sys.stderr)
             raise
         finally:
             tmp.unlink(missing_ok=True)
@@ -363,6 +368,8 @@ def cli_revoke(sender_dir: Path, revocation_dir: Path, out: Path, sender_pw: str
         state, old = _load_sender(sender_dir, sender_pw)
         new, root = Ed25519PrivateKey.generate(), generate_root_key()
         gen = state.generation + 1
+        if gen >= 2**32:
+            raise ValueError("Revocation counter exhausted: run 'init' again")
         write_atomic(out, revocation.make(rev, old.public_key(), new.public_key(), root, transfer_pw, gen), exclusive=True)
         try:
             _save_sender(sender_dir, RatchetState.new(root, gen), new, sender_pw)
@@ -497,7 +504,7 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
 USAGE = """usage: main.py init [SENDER_DIR] [RECIPIENT_DIR] [REVOCATION_DIR]
        main.py revoke [SENDER_DIR] [REVOCATION_DIR] [OUT]
        main.py accept-revocation FILE [RECIPIENT_DIR] [--force]
-       main.py rotate-revocation [REVOCATION_DIR] [OUT]
+       main.py rotate-revocation REVOCATION_DIR [OUT]
        main.py accept-revocation-rotation FILE [RECIPIENT_DIR]
        main.py rotate-key [SENDER_DIR] [OUT]
        main.py accept-rotation FILE [RECIPIENT_DIR]
@@ -532,7 +539,9 @@ def main(argv: list[str] | None = None) -> None:
                 sender, revdir, out, get_password("sender"), get_password("revocation"), get_password("transfer", True)
             )
         elif cmd == "rotate-revocation":
-            revdir = Path(rest[0]) if rest else SENDER_DIR.parent / "revocation"
+            if not rest:  # no default: it must be the directory of THIS deployment
+                sys.exit(USAGE)
+            revdir = Path(rest[0])
             out = Path(rest[1]) if len(rest) > 1 else revdir / f"revocation-rotation-{_stamp()}.afkmrot"
             cli_rotate_revocation(revdir, out, get_password("revocation"))
         elif cmd == "accept-revocation-rotation":

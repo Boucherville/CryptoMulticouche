@@ -46,7 +46,7 @@ python afkm\main.py rotate-key                      # nouvelle clé de signature
 python afkm\main.py accept-rotation rotation.afkmrot   # côté destinataire : fait confiance à la nouvelle clé
 python afkm\main.py revoke                          # compromission : certificat signé par la clé de révocation (hors ligne)
 python afkm\main.py accept-revocation keys\revocation\revocation-DATE.afkmrev   # côté destinataire
-python afkm\main.py rotate-revocation               # change la clé de révocation (l'ancienne signe la nouvelle)
+python afkm\main.py rotate-revocation keys\revocation   # change la clé de révocation (l'ancienne signe la nouvelle)
 python afkm\main.py accept-revocation-rotation keys\revocation\revocation-rotation-DATE.afkmrot   # côté destinataire
 ```
 
