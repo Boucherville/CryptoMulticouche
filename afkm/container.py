@@ -125,7 +125,11 @@ def verify_stream(src: BinaryIO, public_key: Ed25519PublicKey) -> tuple[int, int
     except InvalidSignature as e:
         raise ValueError("Signature verification failed: not signed by the expected sender, or modified") from e
     src.seek(_HEADER.size)
-    leaves = [leaf_hash(nc + ct) for nc, ct in _iter_segments(src, count)]
+    leaves = []
+    for nc, ct in _iter_segments(src, count):
+        leaves.append(leaf_hash(nc + ct))
+        if len(leaves) < count and src.tell() >= size - SIG_LEN:  # the signed count promises more than the file holds
+            raise ValueError("Truncated AFKM container")
     if src.tell() != size - SIG_LEN:
         raise ValueError("Trailing data in AFKM container")
     if root_from_leaf_hashes(leaves) != mroot:

@@ -31,6 +31,7 @@ MAGIC = b"AFKMV2\x00\x00"
 DOMAIN = b"AFKM-revocation-v2\x00"
 SIG_LEN = 64
 MAX_SEALED = 4096
+MAX_SIZE = len(MAGIC) + 64 + 8 + MAX_SEALED + SIG_LEN  # the largest valid certificate
 
 
 def _raw(pk: Ed25519PublicKey) -> bytes:

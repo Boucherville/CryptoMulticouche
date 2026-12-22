@@ -25,6 +25,7 @@ import os
 import struct
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -284,11 +285,24 @@ def cli_init(
     print(f"Revocation public key fingerprint: {_fingerprint(rev.public_key())}")
 
 
-def _read_small(path: Path, size: int) -> bytes:
-    """Read a fixed-size file, refusing any other size BEFORE loading it."""
-    if path.stat().st_size != size:
-        raise ValueError(f"{path} is not a valid file for this command (expected {size} bytes)")
+def _read_small(path: Path, size: int, *, at_most: bool = False) -> bytes:
+    """Read a small file, refusing a wrong size BEFORE loading it (exactly `size`, or up to it)."""
+    actual = path.stat().st_size
+    if actual > size or (actual != size and not at_most):
+        raise ValueError(f"{path} is not a valid file for this command (expected {'at most ' if at_most else ''}{size} bytes)")
     return path.read_bytes()
+
+
+def _drop_cert_unless_stored(out: Path, still_old: Callable[[], bool]) -> None:
+    """After a failed or interrupted state save: delete the certificate only if the old state is
+    still what is on disk. If the new state was stored (the interrupt came after the replace) the
+    certificate is the only way to migrate the recipient: keep it. Any doubt keeps it."""
+    try:
+        old = still_old()
+    except Exception:  # noqa: BLE001 - unreadable state: do not destroy the certificate
+        old = False
+    if old:
+        out.unlink(missing_ok=True)
 
 
 def _tmp(path: Path) -> Path:
@@ -299,6 +313,7 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
     out = src.with_name(src.name + ".afkm")
     with dir_lock(sender_dir):  # load -> advance -> save must not interleave
         _refuse_existing(out)  # before an epoch is consumed
+        _refuse_existing(_tmp(out))  # may be the user's own file: never delete it
         state, signer = _load_sender(sender_dir, password)
         epoch, key = state.epoch, state.key
         if epoch + 1 >= 2**32:  # the counter is a u32 on disk and in the container
@@ -310,10 +325,11 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
         _save_sender(sender_dir, state, signer, password)
         tmp = _tmp(out)
         maybe_published = False
+        tmp_made = False  # only delete a temp file this run created
         try:
-            tmp.unlink(missing_ok=True)  # a stale temp file; unlinking a planted symlink leaves its target alone
             with src.open("rb") as fin:
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+                tmp_made = True
                 with os.fdopen(fd, "wb") as fout:
                     write_stream(fin, fout, key, epoch, size, signer)
                     fout.flush()
@@ -335,7 +351,8 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
                     print(f"Warning: could not give epoch {epoch} back ({e2}); it is skipped.", file=sys.stderr)
             raise
         finally:
-            tmp.unlink(missing_ok=True)
+            if tmp_made:
+                tmp.unlink(missing_ok=True)
     print(f"{out} (epoch {epoch}; ratchet now at {state.epoch})")
     return out
 
@@ -353,7 +370,10 @@ def cli_rotate_key(sender_dir: Path, out: Path, password: str) -> Path:
         try:
             _save_sender(sender_dir, state, new, password)
         except BaseException:
-            out.unlink(missing_ok=True)  # never leave a certificate for a key that was not stored
+            # never leave a certificate for a key that was not stored (nor drop one that was)
+            _drop_cert_unless_stored(
+                out, lambda: _public_raw(_load_sender(sender_dir, password)[1].public_key()) == _public_raw(old.public_key())
+            )
             raise
     print(f"Rotation file: {out}")
     print(f"Old key fingerprint: {_fingerprint(old.public_key())}")
@@ -393,7 +413,9 @@ def cli_revoke(sender_dir: Path, revocation_dir: Path, out: Path, sender_pw: str
         try:
             _save_sender(sender_dir, RatchetState.new(root, gen), new, sender_pw)
         except BaseException:
-            out.unlink(missing_ok=True)
+            _drop_cert_unless_stored(
+                out, lambda: _public_raw(_load_sender(sender_dir, sender_pw)[1].public_key()) == _public_raw(old.public_key())
+            )
             raise
     print(f"Revocation certificate: {out}")
     print(f"Revoked key fingerprint: {_fingerprint(old.public_key())}")
@@ -409,7 +431,7 @@ def cli_accept_revocation(
         old_state, pub, rev = _load_recipient_full(recipient_dir, password)
         if rev is None:
             raise ValueError("No revocation key in these key files (created before 0.5.0): recreate them with 'init'")
-        new, root, gen, revoked = revocation.open_cert(src.read_bytes(), rev, old_state.generation, transfer_pw)
+        new, root, gen, revoked = revocation.open_cert(_read_small(src, revocation.MAX_SIZE, at_most=True), rev, old_state.generation, transfer_pw)
         if revoked != _public_raw(pub) and not force:
             raise ValueError(
                 f"This certificate revokes a different key ({_fingerprint_raw(revoked)}) than the one you trust "
@@ -439,7 +461,10 @@ def cli_rotate_revocation(revocation_dir: Path, out: Path, password: str) -> Pat
         try:
             write_atomic(revocation_dir / "revocation.json", seal(_private_raw(new), password))
         except BaseException:
-            out.unlink(missing_ok=True)
+            _drop_cert_unless_stored(
+                out,
+                lambda: unseal((revocation_dir / "revocation.json").read_bytes(), password) == _private_raw(old),
+            )
             raise
     print(f"Rotation file: {out}")
     print(f"Old revocation key fingerprint: {_fingerprint(old.public_key())}")

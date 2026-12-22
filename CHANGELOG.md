@@ -13,7 +13,10 @@ Durcissement issu d'une revue de code. Aucun changement de format.
 - `decrypt` : après une interruption (Ctrl-C) pendant la sauvegarde de l'état, le `.dec.tmp` n'est conservé que si la clé n'est réellement plus sur disque ; sinon il est supprimé et un nouvel essai fonctionne.
 - `decrypt` : si la publication échoue (disque plein, etc.) alors que la clé est détruite, le message indique que le texte clair est conservé dans le `.dec.tmp`.
 - `init` crée les dossiers de clés en 0700 (POSIX).
-- `encrypt` crée son fichier temporaire en `O_EXCL` (0600) et ne suit plus un lien symbolique préplacé.
+- `encrypt` crée son fichier temporaire en `O_EXCL` (0600) et refuse, sans y toucher, un `<sortie>.tmp` déjà présent (fichier de l'utilisateur, reste d'un plantage ou lien symbolique préplacé : à supprimer à la main). Aucune époque n'est consommée dans ce cas.
+- `accept-revocation` contrôle la taille du certificat avant de le lire.
+- `rotate-key`, `revoke` et `rotate-revocation` : après une interruption pendant la sauvegarde de l'état, le certificat n'est supprimé que si l'ancien état est toujours sur disque ; s'il a été remplacé, le certificat est conservé (il est le seul moyen de migrer le destinataire).
+- `verify` / `decrypt` : un nombre de segments signé supérieur à ce que contient le fichier donne « Truncated » plutôt qu'un diagnostic trompeur.
 - `accept-rotation` et `accept-revocation-rotation` contrôlent la taille du fichier avant de le lire et refusent une rotation qui ne change pas la clé.
 
 ## [0.7.6] - 2026-12-21

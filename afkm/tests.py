@@ -1540,13 +1540,20 @@ def test_init_creates_private_directories(tmp_path: Path, fast_scrypt: None) -> 
         assert (tmp_path / d).stat().st_mode & 0o777 == 0o700
 
 
-def test_encrypt_replaces_stale_tmp(tmp_path: Path, fast_scrypt: None) -> None:
+def test_encrypt_refuses_existing_tmp_without_touching_it(tmp_path: Path, fast_scrypt: None) -> None:
     import main
 
     snd, rcp, _, _ = _cli_setup(tmp_path, 0)
     f = tmp_path / "a.txt"
     f.write_bytes(b"hello")
-    (tmp_path / "a.txt.afkm.tmp").write_bytes(b"stale")
+    tmp = tmp_path / "a.txt.afkm.tmp"
+    tmp.write_bytes(b"mine")
+    before = (snd / "state.json").read_bytes()
+    with pytest.raises(SystemExit, match="already exists"):
+        main.main(["encrypt", str(f), str(snd)])
+    assert tmp.read_bytes() == b"mine"
+    assert (snd / "state.json").read_bytes() == before  # no epoch consumed
+    tmp.unlink()
     main.main(["encrypt", str(f), str(snd)])
     main.main(["decrypt", str(tmp_path / "a.txt.afkm"), str(rcp)])
     assert (tmp_path / "a.txt.dec").read_bytes() == b"hello"
@@ -1562,7 +1569,8 @@ def test_encrypt_does_not_follow_planted_symlink(tmp_path: Path, fast_scrypt: No
     f = tmp_path / "a.txt"
     f.write_bytes(b"hello")
     (tmp_path / "a.txt.afkm.tmp").symlink_to(victim)
-    main.main(["encrypt", str(f), str(snd)])
+    with pytest.raises(SystemExit, match="already exists"):
+        main.main(["encrypt", str(f), str(snd)])
     assert victim.read_bytes() == b"precious"
 
 
@@ -1582,3 +1590,86 @@ def test_accept_rotation_rejects_wrong_size_and_noop(tmp_path: Path, fast_scrypt
     with pytest.raises(SystemExit, match="does not change"):
         main.main(["accept-rotation", str(noop), str(rcp)])
     assert (rcp / "recipient.json").read_bytes() == before
+
+
+def test_accept_revocation_rejects_oversized_file(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+    import revocation
+
+    _, rcp, _, _ = _cli_setup(tmp_path, 0)
+    big = tmp_path / "big.afkmrev"
+    big.write_bytes(b"\0" * (revocation.MAX_SIZE + 1))
+    with pytest.raises(SystemExit, match="not a valid file"):
+        main.main(["accept-revocation", str(big), str(rcp)])
+
+
+def _interrupt_state_save(m: object, monkeypatch: pytest.MonkeyPatch, *, after_replace: bool) -> None:
+    """Make the next sender-state save raise KeyboardInterrupt, before or after the file is replaced."""
+    real = m._save_sender  # type: ignore[attr-defined]
+
+    def boom(*a: object, **k: object) -> None:
+        if after_replace:
+            real(*a, **k)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(m, "_save_sender", boom)
+
+
+def test_rotate_key_interrupt_before_save_removes_certificate(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+    out = tmp_path / "rot.afkmrot"
+    _interrupt_state_save(main, monkeypatch, after_replace=False)
+    with pytest.raises(SystemExit):
+        main.main(["rotate-key", str(snd), str(out)])
+    assert not out.exists()
+
+
+def test_rotate_key_interrupt_after_save_keeps_certificate(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 0)
+    out = tmp_path / "rot.afkmrot"
+    _interrupt_state_save(main, monkeypatch, after_replace=True)
+    with pytest.raises(SystemExit):
+        main.main(["rotate-key", str(snd), str(out)])
+    assert out.exists()  # the new key is stored: the certificate is the only way to migrate
+    main.main(["accept-rotation", str(out), str(rcp)])
+
+
+def test_revoke_interrupt_after_save_keeps_certificate(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 0)
+    out = tmp_path / "rev.afkmrev"
+    _interrupt_state_save(main, monkeypatch, after_replace=True)
+    with pytest.raises(SystemExit):
+        main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(out)])
+    assert out.exists()
+    main.main(["accept-revocation", str(out), str(rcp)])
+
+
+def test_verify_reports_truncation_when_count_exceeds_segments(tmp_path: Path, fast_scrypt: None) -> None:
+    import io
+
+    import container
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    signer = Ed25519PrivateKey.generate()
+    buf = io.BytesIO()
+    container.write_stream(io.BytesIO(b"x" * 100), buf, os.urandom(32), 0, 100, signer)
+    blob = bytearray(buf.getvalue())
+    # Re-sign a header that promises one more segment than the file holds.
+    magic, epoch, count, mroot = container._HEADER.unpack(bytes(blob[: container._HEADER.size]))
+    new_hdr = container._HEADER.pack(magic, epoch, count + 1, mroot)
+    blob[: container._HEADER.size] = new_hdr
+    blob[-container.SIG_LEN :] = signer.sign(container.DOMAIN + new_hdr)
+    with pytest.raises(ValueError, match="Truncated"):
+        container.verify_stream(io.BytesIO(bytes(blob)), signer.public_key())
