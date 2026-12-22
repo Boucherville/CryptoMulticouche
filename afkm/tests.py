@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -1485,3 +1486,99 @@ def test_revocation_counter_exhaustion_is_a_clear_error(tmp_path: Path, fast_scr
     with pytest.raises(SystemExit, match="exhausted"):
         main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(tmp_path / "c")])
     assert not (tmp_path / "c").exists()
+
+
+def test_unseal_rejects_non_finite_cost(tmp_path: Path) -> None:
+    import keystore
+
+    for n in ("Infinity", "1e999", "NaN"):
+        blob = f'{{"v": 1, "kdf": "scrypt", "n": {n}, "salt": "00", "nonce": "00", "ct": "00"}}'.encode()
+        with pytest.raises(ValueError, match="Not a password-protected"):
+            keystore.unseal(blob, "pw")
+
+
+def test_decrypt_interrupted_state_save_keeps_key_and_no_stale_tmp(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    _, rcp, encs, plains = _cli_setup(tmp_path, 1)
+
+    def boom(*a: object, **k: object) -> None:
+        raise KeyboardInterrupt
+
+    real = main._save_recipient
+    main._save_recipient = boom
+    try:
+        with pytest.raises(SystemExit):
+            main.main(["decrypt", str(encs[0]), str(rcp)])
+    finally:
+        main._save_recipient = real
+    assert not list(tmp_path.glob("*.tmp"))  # the key is still stored: nothing to keep
+    main.main(["decrypt", str(encs[0]), str(rcp)])  # so a retry works
+    assert (tmp_path / "f0.txt.dec").read_bytes() == plains[0]
+
+
+def test_decrypt_publish_failure_says_where_plaintext_is(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    _, rcp, encs, plains = _cli_setup(tmp_path, 1)
+
+    def full(*a: object, **k: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(main, "publish_exclusive", full)
+    with pytest.raises(SystemExit, match="plaintext is kept in"):
+        main.main(["decrypt", str(encs[0]), str(rcp)])
+    assert (tmp_path / "f0.txt.dec.tmp").read_bytes() == plains[0]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_init_creates_private_directories(tmp_path: Path, fast_scrypt: None) -> None:
+    _cli_setup(tmp_path, 0)
+    for d in ("sender", "recipient", "revocation"):
+        assert (tmp_path / d).stat().st_mode & 0o777 == 0o700
+
+
+def test_encrypt_replaces_stale_tmp(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 0)
+    f = tmp_path / "a.txt"
+    f.write_bytes(b"hello")
+    (tmp_path / "a.txt.afkm.tmp").write_bytes(b"stale")
+    main.main(["encrypt", str(f), str(snd)])
+    main.main(["decrypt", str(tmp_path / "a.txt.afkm"), str(rcp)])
+    assert (tmp_path / "a.txt.dec").read_bytes() == b"hello"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_encrypt_does_not_follow_planted_symlink(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    snd, _, _, _ = _cli_setup(tmp_path, 0)
+    victim = tmp_path / "victim.txt"
+    victim.write_bytes(b"precious")
+    f = tmp_path / "a.txt"
+    f.write_bytes(b"hello")
+    (tmp_path / "a.txt.afkm.tmp").symlink_to(victim)
+    main.main(["encrypt", str(f), str(snd)])
+    assert victim.read_bytes() == b"precious"
+
+
+def test_accept_rotation_rejects_wrong_size_and_noop(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+    import rotation
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 0)
+    big = tmp_path / "big.afkmrot"
+    big.write_bytes(b"\0" * 10_000)
+    before = (rcp / "recipient.json").read_bytes()
+    with pytest.raises(SystemExit, match="not a valid file"):
+        main.main(["accept-rotation", str(big), str(rcp)])
+    _, signer = main._load_sender(snd, "sender-pw")
+    noop = tmp_path / "noop.afkmrot"
+    noop.write_bytes(rotation.make(signer, signer.public_key()))
+    with pytest.raises(SystemExit, match="does not change"):
+        main.main(["accept-rotation", str(noop), str(rcp)])
+    assert (rcp / "recipient.json").read_bytes() == before

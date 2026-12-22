@@ -3,6 +3,19 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [0.7.7] - 2026-12-22
+
+Durcissement issu d'une revue de code. Aucun changement de format.
+
+### Corrigé
+
+- Un coût scrypt non fini (`Infinity`, `1e999`) dans un fichier de clés donne l'erreur habituelle au lieu d'une trace Python.
+- `decrypt` : après une interruption (Ctrl-C) pendant la sauvegarde de l'état, le `.dec.tmp` n'est conservé que si la clé n'est réellement plus sur disque ; sinon il est supprimé et un nouvel essai fonctionne.
+- `decrypt` : si la publication échoue (disque plein, etc.) alors que la clé est détruite, le message indique que le texte clair est conservé dans le `.dec.tmp`.
+- `init` crée les dossiers de clés en 0700 (POSIX).
+- `encrypt` crée son fichier temporaire en `O_EXCL` (0600) et ne suit plus un lien symbolique préplacé.
+- `accept-rotation` et `accept-revocation-rotation` contrôlent la taille du fichier avant de le lire et refusent une rotation qui ne change pas la clé.
+
 ## [0.7.6] - 2026-12-21
 
 Correctifs issus d'une revue de code. Aucun changement de format.

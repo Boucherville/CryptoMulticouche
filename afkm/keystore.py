@@ -47,7 +47,7 @@ def unseal(blob: bytes, password: str) -> bytes:
         d = json.loads(blob)
         version, kdf, n = d["v"], d["kdf"], int(d["n"])
         salt, nonce, ct = (bytes.fromhex(d[k]) for k in ("salt", "nonce", "ct"))
-    except (KeyError, TypeError, ValueError) as e:  # JSON and hex errors are ValueErrors
+    except (KeyError, TypeError, ValueError, OverflowError) as e:  # JSON and hex errors are ValueErrors
         raise ValueError(
             "Not a password-protected AFKM key file (unprotected files from older "
             "versions must be recreated with 'init')"

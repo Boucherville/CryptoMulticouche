@@ -255,7 +255,10 @@ def cli_init(
     """
     _check_not_initialised(sender_dir, recipient_dir, revocation_dir)
     for d in (sender_dir, recipient_dir, revocation_dir):
+        existed = d.exists()
         d.mkdir(parents=True, exist_ok=True)
+        if not existed:
+            d.chmod(0o700)  # private to this user (no effect on Windows)
     with contextlib.ExitStack() as locks:
         for d in {p.resolve(): p for p in (sender_dir, recipient_dir, revocation_dir)}.values():
             locks.enter_context(dir_lock(d))
@@ -281,6 +284,13 @@ def cli_init(
     print(f"Revocation public key fingerprint: {_fingerprint(rev.public_key())}")
 
 
+def _read_small(path: Path, size: int) -> bytes:
+    """Read a fixed-size file, refusing any other size BEFORE loading it."""
+    if path.stat().st_size != size:
+        raise ValueError(f"{path} is not a valid file for this command (expected {size} bytes)")
+    return path.read_bytes()
+
+
 def _tmp(path: Path) -> Path:
     return path.with_name(path.name + ".tmp")
 
@@ -301,10 +311,13 @@ def cli_encrypt(src: Path, sender_dir: Path, password: str) -> Path:
         tmp = _tmp(out)
         maybe_published = False
         try:
-            with src.open("rb") as fin, tmp.open("wb") as fout:
-                write_stream(fin, fout, key, epoch, size, signer)
-                fout.flush()
-                os.fsync(fout.fileno())  # the data must be on disk before the name appears
+            tmp.unlink(missing_ok=True)  # a stale temp file; unlinking a planted symlink leaves its target alone
+            with src.open("rb") as fin:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+                with os.fdopen(fd, "wb") as fout:
+                    write_stream(fin, fout, key, epoch, size, signer)
+                    fout.flush()
+                    os.fsync(fout.fileno())  # the data must be on disk before the name appears
             maybe_published = True  # from here an interrupt may have left the file behind
             try:
                 publish_exclusive(tmp, out)
@@ -352,7 +365,9 @@ def cli_rotate_key(sender_dir: Path, out: Path, password: str) -> Path:
 def cli_accept_rotation(src: Path, recipient_dir: Path, password: str) -> None:
     with dir_lock(recipient_dir):
         state, pub, rev = _load_recipient_full(recipient_dir, password)
-        new = rotation.verify(src.read_bytes(), pub)
+        new = rotation.verify(_read_small(src, rotation.SIZE), pub)
+        if _public_raw(new) == _public_raw(pub):
+            raise ValueError("This rotation file does not change the trusted key")
         _save_recipient(recipient_dir, state, new, password, rev)
     print(f"Trusted sender key: {_fingerprint(pub)} -> {_fingerprint(new)}")
 
@@ -437,7 +452,9 @@ def cli_accept_revocation_rotation(src: Path, recipient_dir: Path, password: str
         state, pub, rev = _load_recipient_full(recipient_dir, password)
         if rev is None:
             raise ValueError("No revocation key in these key files (created before 0.5.0): recreate them with 'init'")
-        new = rotation.verify(src.read_bytes(), rev, revocation=True)
+        new = rotation.verify(_read_small(src, rotation.SIZE), rev, revocation=True)
+        if _public_raw(new) == _public_raw(rev):
+            raise ValueError("This rotation file does not change the trusted revocation key")
         _save_recipient(recipient_dir, state, pub, password, new)
     print(f"Trusted revocation key: {_fingerprint(rev)} -> {_fingerprint(new)}")
 
@@ -460,6 +477,15 @@ def cli_decrypt(src: Path, recipient_dir: Path, password: str) -> Path:
     """
     with dir_lock(recipient_dir):
         return _decrypt_locked(src, recipient_dir, password)
+
+
+def _epoch_key_still_stored(recipient_dir: Path, password: str, epoch: int) -> bool:
+    """After an interrupted state save: is the epoch key still on disk? Any doubt answers False."""
+    try:
+        _load_recipient_full(recipient_dir, password)[0].candidate(epoch)
+    except Exception:  # noqa: BLE001 - unreadable or key gone: treat the plaintext as the only copy
+        return False
+    return True
 
 
 def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
@@ -491,10 +517,15 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
         except Exception:
             keep_tmp = False  # the state write is atomic: the old state, key included, is intact
             raise
+        except BaseException:  # interrupted: keep the plaintext only if the key is really gone
+            keep_tmp = not _epoch_key_still_stored(recipient_dir, password, used[0])
+            raise
         try:
             publish_exclusive(tmp, out)  # never overwrite something that appeared meanwhile
         except FileExistsError:
             raise FileExistsError(f"{out} appeared while decrypting; the plaintext is kept in {tmp}") from None
+        except OSError as e:  # the key is already destroyed: say where the plaintext is
+            raise OSError(f"{e} (the plaintext is kept in {tmp}: recover it from there)") from e
         fsync_dir(out.parent)
         keep_tmp = False
     except InvalidTag as e:
