@@ -3,6 +3,16 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [0.7.6] - 2026-12-21
+
+Correctifs issus d'une revue de code. Aucun changement de format.
+
+### Corrigé
+
+- `decrypt` : la source est ouverte avant de créer le `.dec.tmp` ; une source absente ou verrouillée ne laisse plus de fichier temporaire vide (Windows) et l'erreur d'origine est affichée.
+- `accept-revocation` : la clé révoquée et la clé de confiance sont affichées sous la même forme d'empreinte, donc comparables.
+- `accept-revocation --force` sans fichier affiche l'usage au lieu d'un `IndexError`.
+
 ## [0.7.5] - 2026-12-21
 
 Correctifs issus d'une revue de code. Aucun changement de format. **`rotate-revocation` exige maintenant le dossier de révocation en argument.**

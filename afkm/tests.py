@@ -1125,11 +1125,34 @@ def test_accept_revocation_warns_on_different_revoked_key(
     main.main(["revoke", str(snd), str(tmp_path / "revocation"), str(c2)])  # revokes K1, not K0
     capsys.readouterr()
     before = (rcp / "recipient.json").read_bytes()
-    with pytest.raises(SystemExit, match="--force"):
+    with pytest.raises(SystemExit, match="--force") as exc:
         main.main(["accept-revocation", str(c2), str(rcp)])
     assert (rcp / "recipient.json").read_bytes() == before  # refused BEFORE anything changed
+    # Both keys are shown as the same kind of fingerprint, so they can be compared.
+    import re
+
+    fps = re.findall(r"\(([0-9a-f]{32})\)", str(exc.value))
+    assert len(fps) == 2 and fps[0] != fps[1]
     main.main(["accept-revocation", str(c2), str(rcp), "--force"])
-    assert "WARNING" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "WARNING" in out and fps[0] in out
+
+
+def test_accept_revocation_force_without_file_shows_usage(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    with pytest.raises(SystemExit, match="accept-revocation"):
+        main.main(["accept-revocation", "--force"])
+
+
+def test_decrypt_missing_source_leaves_no_tmp(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    _, rcp, _, _ = _cli_setup(tmp_path, 0)
+    missing = tmp_path / "missing.afkm"
+    with pytest.raises(SystemExit):
+        main.main(["decrypt", str(missing), str(rcp)])
+    assert not list(tmp_path.glob("missing*.tmp")) and not (tmp_path / "missing.dec").exists()
 
 
 def test_missing_key_directory_message(tmp_path: Path, fast_scrypt: None) -> None:

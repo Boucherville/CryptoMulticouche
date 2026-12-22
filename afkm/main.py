@@ -81,8 +81,12 @@ def _public_raw(pk: Ed25519PublicKey) -> bytes:
     return pk.public_bytes(Encoding.Raw, PublicFormat.Raw)
 
 
+def _fingerprint_raw(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
 def _fingerprint(pk: Ed25519PublicKey) -> str:
-    return hashlib.sha256(_public_raw(pk)).hexdigest()[:32]
+    return _fingerprint_raw(_public_raw(pk))
 
 
 def encrypt_file(data: bytes, state: RatchetState, signer: Ed25519PrivateKey) -> bytes:
@@ -393,7 +397,7 @@ def cli_accept_revocation(
         new, root, gen, revoked = revocation.open_cert(src.read_bytes(), rev, old_state.generation, transfer_pw)
         if revoked != _public_raw(pub) and not force:
             raise ValueError(
-                f"This certificate revokes a different key ({revoked.hex()[:32]}) than the one you trust "
+                f"This certificate revokes a different key ({_fingerprint_raw(revoked)}) than the one you trust "
                 f"({_fingerprint(pub)}). Normal if an attacker rotated you to his own key; otherwise a newer "
                 "certificate may exist: check the fingerprints with the sender, then use --force."
             )
@@ -401,7 +405,7 @@ def cli_accept_revocation(
         _save_recipient(recipient_dir, RecipientState.new(root, gen), new, password, rev)
     print(f"Trusted sender key: {_fingerprint(pub)} -> {_fingerprint(new)} (ratchet restarted at epoch 0)")
     if revoked != _public_raw(pub):
-        print(f"WARNING: --force applied; the certificate revoked {revoked.hex()[:32]}, not the key you trusted.")
+        print(f"WARNING: --force applied; the certificate revoked {_fingerprint_raw(revoked)}, not the key you trusted.")
     print(
         f"Dropped {len(old_state.skipped)} key(s) of the old chain: files from it that were not "
         "decrypted yet can no longer be opened."
@@ -474,11 +478,12 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
 
     keep_tmp = False
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
-        with src.open("rb") as fin, os.fdopen(fd, "wb") as fout:
-            decrypt_stream(fin, fout, pub, key_for)
-            fout.flush()
-            os.fsync(fout.fileno())  # the plaintext must be on disk BEFORE the key is destroyed
+        with src.open("rb") as fin:  # open the source first: a failure here must not create the temp file
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            with os.fdopen(fd, "wb") as fout:
+                decrypt_stream(fin, fout, pub, key_for)
+                fout.flush()
+                os.fsync(fout.fileno())  # the plaintext must be on disk BEFORE the key is destroyed
         state.consume(used[0])
         keep_tmp = True  # from here an interrupt must never delete the only copy of the plaintext
         try:
@@ -550,10 +555,10 @@ def main(argv: list[str] | None = None) -> None:
             recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
             cli_accept_revocation_rotation(Path(rest[0]), recipient, get_password("recipient"))
         elif cmd == "accept-revocation":
-            if not rest:
-                sys.exit(USAGE)
             force = "--force" in rest
             rest = [a for a in rest if a != "--force"]
+            if not rest:
+                sys.exit(USAGE)
             recipient = Path(rest[1]) if len(rest) > 1 else RECIPIENT_DIR
             cli_accept_revocation(
                 Path(rest[0]), recipient, get_password("recipient"), get_password("transfer"), force
