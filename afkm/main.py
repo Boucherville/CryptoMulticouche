@@ -361,7 +361,8 @@ def cli_rotate_key(sender_dir: Path, out: Path, password: str) -> Path:
     """Replace the signing key. The rotation file is written BEFORE the state, so that a
     crash can never leave the sender with a new key and no certificate to migrate the
     recipient. A hard crash between the two leaves a rotation file for a key that was
-    never stored: delete it (the next run refuses to overwrite it) and start again."""
+    never stored: delete it (a rerun with the default timestamped name does NOT notice it: look for
+    stray rotation-*.afkmrot files) and start again."""
     with dir_lock(sender_dir):
         _refuse_existing(out)
         state, old = _load_sender(sender_dir, password)
@@ -395,7 +396,8 @@ def cli_accept_rotation(src: Path, recipient_dir: Path, password: str) -> None:
 def cli_revoke(sender_dir: Path, revocation_dir: Path, out: Path, sender_pw: str, revocation_pw: str, transfer_pw: str) -> Path:
     """Compromise recovery. Needs the OFFLINE revocation key. Writes the certificate
     BEFORE replacing the sender state, so a crash leaves the old state usable (a certificate
-    left behind by a hard crash is refused on the next run: delete it)."""
+    left behind by a hard crash is NOT noticed by a rerun with the default timestamped name: look for
+    stray revocation-*.afkmrev files and delete them, never hand one over)."""
     with contextlib.ExitStack() as locks:
         locks.enter_context(dir_lock(revocation_dir))
         if sender_dir.resolve() != revocation_dir.resolve():  # one lock per distinct directory
@@ -519,7 +521,7 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
     if os.path.lexists(out):
         raise FileExistsError(f"{out} already exists: move or delete it first")
     tmp = _tmp(out)
-    if tmp.exists():  # may be the only copy of a plaintext whose key is already destroyed
+    if os.path.lexists(tmp):  # (a dangling symlink counts) may be the only copy of a plaintext whose key is already destroyed
         raise FileExistsError(f"{tmp} exists: it may hold an earlier plaintext; recover it or delete it first")
     used: list[int] = []
 
@@ -528,9 +530,11 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
         return state.candidate(epoch)  # read-only; the epoch is signed, but stay defensive
 
     keep_tmp = False
+    tmp_made = False  # only delete a temp file this run created
     try:
         with src.open("rb") as fin:  # open the source first: a failure here must not create the temp file
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            tmp_made = True
             with os.fdopen(fd, "wb") as fout:
                 decrypt_stream(fin, fout, pub, key_for)
                 fout.flush()
@@ -556,7 +560,7 @@ def _decrypt_locked(src: Path, recipient_dir: Path, password: str) -> Path:
     except InvalidTag as e:
         raise ValueError("Authentication failed: wrong key or tampered file") from e
     finally:
-        if not keep_tmp:
+        if tmp_made and not keep_tmp:
             tmp.unlink(missing_ok=True)
     print(out)
     return out

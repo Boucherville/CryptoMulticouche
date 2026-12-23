@@ -107,9 +107,14 @@ def write_atomic(path: Path, data: bytes, *, exclusive: bool = False) -> None:
     removed if anything fails. With exclusive=True an existing `path` is never overwritten.
     """
     tmp = path.with_name(path.name + ".tmp")
-    tmp.unlink(missing_ok=True)
+    if exclusive and os.path.lexists(tmp):  # the name comes from the user: it may be their own file
+        raise FileExistsError(f"{tmp} already exists: move or delete it first")
+    if not exclusive:
+        tmp.unlink(missing_ok=True)  # key files: the tool's own temp name, a leftover of a crash
+    tmp_made = False  # only delete a temp file this call created
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        tmp_made = True
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
@@ -120,7 +125,8 @@ def write_atomic(path: Path, data: bytes, *, exclusive: bool = False) -> None:
             os.replace(tmp, path)
         fsync_dir(path.parent)
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp_made:
+            tmp.unlink(missing_ok=True)
 
 
 @contextlib.contextmanager

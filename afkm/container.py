@@ -118,6 +118,8 @@ def verify_stream(src: BinaryIO, public_key: Ed25519PublicKey) -> tuple[int, int
     if len(header) < _HEADER.size or size < _HEADER.size + SIG_LEN:
         raise ValueError("Truncated AFKM container")
     _, epoch, count, mroot = _HEADER.unpack(header)
+    if count < 1:  # write_stream never emits 0; with no segment nothing would authenticate the epoch key
+        raise ValueError("Invalid AFKM container: no segment")
     src.seek(size - SIG_LEN)
     signature = src.read(SIG_LEN)
     try:

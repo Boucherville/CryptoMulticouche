@@ -5,10 +5,14 @@ Prototype de recherche, non audité.
 
 ## [0.7.7] - 2026-12-22
 
-Durcissement issu d'une revue de code. Aucun changement de format.
+Durcissement issu de revues de code, dont **un correctif de sécurité** (conteneur à 0 segment). Aucun changement de format.
 
 ### Corrigé
 
+- **Sécurité** : un conteneur signé annonçant 0 segment est refusé. Il n'authentifiait aucune clé d'époque : qui détenait la clé de signature volée pouvait faire consommer au destinataire jusqu'à 1 000 clés d'époque par fichier, jusqu'à rendre illisibles des fichiers légitimes pas encore reçus.
+- `decrypt` : un `.dec.tmp` qui n'a pas été créé par l'exécution (lien symbolique pendant, fichier apparu entre-temps) n'est plus jamais supprimé.
+- Les fichiers de sortie de `rotate-key`, `revoke` et `rotate-revocation` : un `<sortie>.tmp` existant est refusé au lieu d'être supprimé.
+- Le message « too far ahead » indique le recours (`revoke` / `accept-revocation`) ; limite et certificats orphelins documentés dans le README.
 - Un coût scrypt non fini (`Infinity`, `1e999`) dans un fichier de clés donne l'erreur habituelle au lieu d'une trace Python.
 - `decrypt` : après une interruption (Ctrl-C) pendant la sauvegarde de l'état, le `.dec.tmp` n'est conservé que si la clé n'est réellement plus sur disque ; sinon il est supprimé et un nouvel essai fonctionne.
 - `decrypt` : si la publication échoue (disque plein, etc.) alors que la clé est détruite, le message indique que le texte clair est conservé dans le `.dec.tmp`.

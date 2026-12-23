@@ -62,7 +62,10 @@ class RecipientState:
         if epoch < self.next_epoch:
             raise ValueError(f"Epoch {epoch} already used, or its key was destroyed")
         if epoch - self.next_epoch > MAX_SKIP:
-            raise ValueError(f"Epoch {epoch} is too far ahead of {self.next_epoch}")
+            raise ValueError(
+                f"Epoch {epoch} is too far ahead of {self.next_epoch} (more than {MAX_SKIP} files missed): "
+                "the sender must run 'revoke' and you 'accept-revocation' to restart the chain"
+            )
         return key_at(self.key, epoch - self.next_epoch)
 
     def consume(self, epoch: int) -> None:

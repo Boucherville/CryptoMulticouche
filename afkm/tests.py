@@ -1673,3 +1673,72 @@ def test_verify_reports_truncation_when_count_exceeds_segments(tmp_path: Path, f
     blob[-container.SIG_LEN :] = signer.sign(container.DOMAIN + new_hdr)
     with pytest.raises(ValueError, match="Truncated"):
         container.verify_stream(io.BytesIO(bytes(blob)), signer.public_key())
+
+
+def test_zero_segment_container_is_refused_and_burns_no_keys(tmp_path: Path, fast_scrypt: None) -> None:
+    import hashlib
+
+    import container
+    import main
+
+    snd, rcp, _, _ = _cli_setup(tmp_path, 0)
+    _, signer = main._load_sender(snd, "sender-pw")
+    hdr = container._HEADER.pack(container.MAGIC, 900, 0, hashlib.sha256(b"").digest())
+    forged = tmp_path / "forged.afkm"
+    forged.write_bytes(hdr + signer.sign(container.DOMAIN + hdr))  # validly signed, nothing to authenticate
+    before = (rcp / "recipient.json").read_bytes()
+    with pytest.raises(SystemExit, match="no segment"):
+        main.main(["decrypt", str(forged), str(rcp)])
+    assert (rcp / "recipient.json").read_bytes() == before
+    assert not list(tmp_path.glob("forged*.dec*"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_decrypt_refuses_dangling_symlink_tmp_and_keeps_it(tmp_path: Path, fast_scrypt: None) -> None:
+    import main
+
+    _, rcp, encs, _ = _cli_setup(tmp_path, 1)
+    link = tmp_path / "f0.txt.dec.tmp"
+    link.symlink_to(tmp_path / "nowhere")
+    with pytest.raises(SystemExit, match="exists"):
+        main.main(["decrypt", str(encs[0]), str(rcp)])
+    assert link.is_symlink()
+
+
+def test_decrypt_does_not_delete_tmp_it_did_not_create(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    _, rcp, encs, _ = _cli_setup(tmp_path, 1)
+    tmp = tmp_path / "f0.txt.dec.tmp"
+    real_lexists = os.path.lexists
+
+    def late(p: object) -> bool:  # the foreign file appears right after the guard
+        r = real_lexists(p)  # type: ignore[arg-type]
+        if str(p).endswith(".dec.tmp") and not r:
+            tmp.write_bytes(b"foreign")
+        return r
+
+    monkeypatch.setattr(os.path, "lexists", late)
+    with pytest.raises(SystemExit):
+        main.main(["decrypt", str(encs[0]), str(rcp)])
+    assert tmp.read_bytes() == b"foreign"
+
+
+def test_exclusive_write_keeps_foreign_tmp(tmp_path: Path) -> None:
+    import keystore
+
+    (tmp_path / "notes.tmp").write_bytes(b"mine")
+    with pytest.raises(FileExistsError):
+        keystore.write_atomic(tmp_path / "notes", b"x", exclusive=True)
+    assert (tmp_path / "notes.tmp").read_bytes() == b"mine"
+    assert not (tmp_path / "notes").exists()
+
+
+def test_too_far_ahead_names_the_remedy() -> None:
+    from ratchet import MAX_SKIP, RecipientState
+
+    st = RecipientState.new(os.urandom(32))
+    with pytest.raises(ValueError, match="revoke"):
+        st.candidate(MAX_SKIP + 5)

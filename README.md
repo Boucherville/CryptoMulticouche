@@ -170,7 +170,14 @@ Measure-Command { python afkm\main.py decrypt data\bigfile.bin.afkm keys\r }
 - **Déchiffrement unique** : la clé d'un fichier est détruite après usage ; perdre
   le `.dec` avant de l'avoir sauvegardé, c'est perdre le fichier. Détails et autres
   limites : [THREAT_MODEL.md](THREAT_MODEL.md).
-- Au-delà de 1 000 clés d'époques sautées, les plus anciennes sont détruites.
+- Au-delà de 1 000 clés d'époques sautées, les plus anciennes sont détruites. Un
+  destinataire qui rate plus de 1 000 fichiers consécutifs ne peut plus rien déchiffrer
+  (« too far ahead ») : le seul recours est `revoke` côté émetteur puis `accept-revocation`
+  côté destinataire, qui repartent d'une nouvelle chaîne.
+- Un arrêt brutal pendant `rotate-key`, `revoke` ou `rotate-revocation` peut laisser un
+  certificat orphelin (`rotation-*.afkmrot`, `revocation-*.afkmrev`) dont la clé n'a pas été
+  enregistrée : le supprimer, ne jamais le transmettre. Un nouvel essai avec le nom par
+  défaut ne le détecte pas.
 - `init` crée les deux dossiers côte à côte ; il faut ensuite déplacer
   `keys\recipient` vers le destinataire (et le supprimer de la machine de
   l'émetteur). Un mot de passe faible reste attaquable par force brute si le
