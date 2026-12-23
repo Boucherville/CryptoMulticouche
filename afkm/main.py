@@ -161,7 +161,9 @@ def get_password(role: str, confirm: bool = False) -> str:
     return pw
 
 
-def _save_sender(sender_dir: Path, state: RatchetState, signer: Ed25519PrivateKey, password: str) -> None:
+def _save_sender(
+    sender_dir: Path, state: RatchetState, signer: Ed25519PrivateKey, password: str, *, exclusive: bool = False
+) -> None:
     payload = json.dumps(
         {
             "epoch": state.epoch,
@@ -170,7 +172,7 @@ def _save_sender(sender_dir: Path, state: RatchetState, signer: Ed25519PrivateKe
             "generation": state.generation,
         }
     ).encode()
-    write_atomic(sender_dir / "state.json", seal(payload, password))
+    write_atomic(sender_dir / "state.json", seal(payload, password), exclusive=exclusive)
 
 
 def _load_sender(sender_dir: Path, password: str) -> tuple[RatchetState, Ed25519PrivateKey]:
@@ -200,11 +202,13 @@ def _save_recipient(
     sender_pub: Ed25519PublicKey,
     password: str,
     revocation_pub: Ed25519PublicKey | None = None,
+    *,
+    exclusive: bool = False,
 ) -> None:
     d: dict[str, object] = {**state.to_dict(), "sender_pub": _public_raw(sender_pub).hex()}
     if revocation_pub is not None:
         d["revocation_pub"] = _public_raw(revocation_pub).hex()
-    write_atomic(recipient_dir / "recipient.json", seal(json.dumps(d).encode(), password))
+    write_atomic(recipient_dir / "recipient.json", seal(json.dumps(d).encode(), password), exclusive=exclusive)
 
 
 def _load_recipient_full(
@@ -216,8 +220,8 @@ def _load_recipient_full(
     state = RecipientState.from_dict(d)
     try:
         pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(d["sender_pub"]))
-        rev = d.get("revocation_pub")
-        rev_pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(rev)) if rev else None
+        rev = d.get("revocation_pub")  # absent = older state; present but empty or malformed = corrupt
+        rev_pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(rev)) if rev is not None else None
     except KeyError as e:
         raise ValueError(OLD_KEYS) from e
     except (ValueError, TypeError) as e:
@@ -268,12 +272,16 @@ def cli_init(
         signer, rev = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
         created: list[Path] = []  # only what THIS run wrote is rolled back
         try:  # all or nothing: a half-initialised set would block every later 'init'
+            # exclusive: a file that appeared since the check is never overwritten (nor, being
+            # recorded only after its write succeeded, rolled back)
+            _save_recipient(
+                recipient_dir, RecipientState.new(root), signer.public_key(), recipient_pw, rev.public_key(), exclusive=True
+            )
             created.append(recipient_dir / "recipient.json")
-            _save_recipient(recipient_dir, RecipientState.new(root), signer.public_key(), recipient_pw, rev.public_key())
+            _save_sender(sender_dir, RatchetState.new(root), signer, sender_pw, exclusive=True)
             created.append(sender_dir / "state.json")
-            _save_sender(sender_dir, RatchetState.new(root), signer, sender_pw)
+            write_atomic(revocation_dir / "revocation.json", seal(_private_raw(rev), revocation_pw), exclusive=True)
             created.append(revocation_dir / "revocation.json")
-            write_atomic(created[-1], seal(_private_raw(rev), revocation_pw))
         except BaseException:
             for f in created:
                 f.unlink(missing_ok=True)

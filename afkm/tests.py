@@ -1066,11 +1066,11 @@ def test_init_rolls_back_on_failure(tmp_path: Path, fast_scrypt: None, monkeypat
     real = keystore.write_atomic
     calls: list[Path] = []
 
-    def flaky(path: Path, data: bytes) -> None:
+    def flaky(path: Path, data: bytes, *, exclusive: bool = False) -> None:
         calls.append(path)
         if path.name == "revocation.json":
             raise OSError("disk full")
-        real(path, data)
+        real(path, data, exclusive=exclusive)
 
     monkeypatch.setattr(main, "write_atomic", flaky)
     monkeypatch.setattr(keystore, "write_atomic", flaky)
@@ -1742,3 +1742,73 @@ def test_too_far_ahead_names_the_remedy() -> None:
     st = RecipientState.new(os.urandom(32))
     with pytest.raises(ValueError, match="revoke"):
         st.candidate(MAX_SKIP + 5)
+
+
+def test_init_does_not_overwrite_or_delete_a_file_that_appears_meanwhile(
+    tmp_path: Path, fast_scrypt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main
+
+    snd, rcp, rev = tmp_path / "s", tmp_path / "r", tmp_path / "rev"
+    real = main._save_sender
+
+    def appears(*a: object, **k: object) -> None:  # restored by a backup tool right after the check
+        (snd / "state.json").write_bytes(b"restored")
+        real(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(main, "_save_sender", appears)
+    with pytest.raises(SystemExit):
+        main.main(["init", str(snd), str(rcp), str(rev)])
+    assert (snd / "state.json").read_bytes() == b"restored"
+    assert not (rcp / "recipient.json").exists()  # what this run created is rolled back
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_lock_file_is_private(tmp_path: Path, fast_scrypt: None) -> None:
+    _cli_setup(tmp_path, 0)
+    assert (tmp_path / "sender" / ".lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_empty_revocation_pub_is_corrupt_not_old(tmp_path: Path, fast_scrypt: None) -> None:
+    import json
+
+    import keystore
+    import main
+
+    _, rcp, _, _ = _cli_setup(tmp_path, 0)
+    d = json.loads(keystore.unseal((rcp / "recipient.json").read_bytes(), "recipient-pw"))
+    d["revocation_pub"] = ""
+    (rcp / "recipient.json").write_bytes(keystore.seal(json.dumps(d).encode(), "recipient-pw"))
+    with pytest.raises(SystemExit, match="invalid"):
+        main.main(["verify", str(tmp_path / "x.afkm"), str(rcp)])
+
+
+def test_decrypt_stream_detects_file_swapped_between_passes(tmp_path: Path) -> None:
+    import io
+
+    import container
+    from crypto import SEGMENT_SIZE
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    signer = Ed25519PrivateKey.generate()
+    key = os.urandom(32)
+    data = os.urandom(3 * SEGMENT_SIZE)
+    good = io.BytesIO()
+    container.write_stream(io.BytesIO(data), good, key, 0, len(data), signer)
+    blob = good.getvalue()
+    # A second container under the SAME key and epoch (only possible after a state restore):
+    # its segments pass AES-GCM at the same index and total, only the Merkle root tells them apart.
+    other = io.BytesIO()
+    container.write_stream(io.BytesIO(os.urandom(len(data))), other, key, 0, len(data), signer)
+    head = container._HEADER.size
+    swapped = blob[:head] + other.getvalue()[head : -container.SIG_LEN] + blob[-container.SIG_LEN :]
+    src = io.BytesIO(blob)
+
+    def key_for(epoch: int) -> bytes:  # called between the two passes
+        src.seek(0)
+        src.truncate()
+        src.write(swapped)
+        return key
+
+    with pytest.raises(ValueError, match="changed while decrypting"):
+        container.decrypt_stream(src, io.BytesIO(), signer.public_key(), key_for)

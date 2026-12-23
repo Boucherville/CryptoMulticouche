@@ -3,6 +3,17 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 Prototype de recherche, non audité.
 
+## [0.7.8] - 2026-12-22
+
+Durcissement issu d'une revue de code. Aucun changement de format.
+
+### Corrigé
+
+- `decrypt` : la deuxième passe (déchiffrement) revérifie l'en-tête et la racine de Merkle signés. Un fichier remplacé entre la vérification et le déchiffrement est refusé (« changed while decrypting ») au lieu de reposer sur AES-GCM seul.
+- `init` écrit ses fichiers de clés en exclusif : un fichier apparu entre la vérification et l'écriture n'est ni écrasé ni supprimé par le rollback.
+- Le fichier `.lock` est créé en 0600.
+- Un `revocation_pub` vide ou invalide dans `recipient.json` est signalé comme corrompu, et non comme un état antérieur à la 0.5.0 (qui conseillerait de refaire `init`).
+
 ## [0.7.7] - 2026-12-22
 
 Durcissement issu de revues de code, dont **un correctif de sécurité** (conteneur à 0 segment). Aucun changement de format.

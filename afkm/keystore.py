@@ -134,7 +134,8 @@ def dir_lock(directory: Path) -> Iterator[None]:
     """Exclusive, non-blocking lock on a directory (released by the OS if the process dies)."""
     if not directory.is_dir():
         raise ValueError(f"{directory}: key directory not found (run 'init' first, or check the path)")
-    with open(directory / ".lock", "a+b") as f:
+    fd = os.open(directory / ".lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "r+b") as f:
         try:
             if sys.platform == "win32":
                 import msvcrt

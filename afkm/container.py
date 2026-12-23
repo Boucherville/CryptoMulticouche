@@ -107,6 +107,12 @@ def verify_stream(src: BinaryIO, public_key: Ed25519PublicKey) -> tuple[int, int
     Returns (epoch, count). Everything read from the header is authentic once the
     signature has been checked, which happens before any segment is read.
     """
+    _, epoch, count, _ = _verify(src, public_key)
+    return epoch, count
+
+
+def _verify(src: BinaryIO, public_key: Ed25519PublicKey) -> tuple[bytes, int, int, bytes]:
+    """verify_stream plus the verified header bytes and Merkle root (for a second pass)."""
     size = src.seek(0, os.SEEK_END)
     src.seek(0)
     header = src.read(_HEADER.size)
@@ -136,7 +142,7 @@ def verify_stream(src: BinaryIO, public_key: Ed25519PublicKey) -> tuple[int, int
         raise ValueError("Trailing data in AFKM container")
     if root_from_leaf_hashes(leaves) != mroot:
         raise ValueError("Merkle verification failed")
-    return epoch, count
+    return header, epoch, count, mroot
 
 
 def decrypt_stream(src: BinaryIO, dst: BinaryIO, public_key: Ed25519PublicKey,
@@ -146,7 +152,17 @@ def decrypt_stream(src: BinaryIO, dst: BinaryIO, public_key: Ed25519PublicKey,
     Raises InvalidTag if a segment fails authentication; `dst` may then hold
     partial output, so callers should write to a temporary file.
     """
-    epoch, count = verify_stream(src, public_key)
+    header, epoch, count, mroot = _verify(src, public_key)
     key = key_for_epoch(epoch)
-    src.seek(_HEADER.size)
-    dst.writelines(decrypt_segment(key, i, count, nonce, ct) for i, (nonce, ct) in enumerate(_iter_segments(src, count)))
+    # Pass 2 re-reads the file: check again that what is decrypted is what the signature covers,
+    # so a file swapped between the two passes cannot be accepted on AES-GCM alone.
+    size = src.seek(0, os.SEEK_END)
+    src.seek(0)
+    if src.read(_HEADER.size) != header:
+        raise ValueError("File changed while decrypting")
+    leaves = []
+    for i, (nonce, ct) in enumerate(_iter_segments(src, count)):
+        leaves.append(leaf_hash(nonce + ct))
+        dst.write(decrypt_segment(key, i, count, nonce, ct))
+    if src.tell() != size - SIG_LEN or root_from_leaf_hashes(leaves) != mroot:
+        raise ValueError("File changed while decrypting")
